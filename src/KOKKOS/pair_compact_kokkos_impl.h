@@ -784,7 +784,7 @@ void PairCompactKokkos<DeviceType>::launch_cluster_kernel(LAMMPS *lmp, const Phy
     if constexpr (EV) {
       const int cap = cl.d_atom.extent(0);
       if (d_ev.extent(0) == 0) d_ev = Kokkos::View<double *, DeviceType>("pair:cluster_ev", 8);
-      Kokkos::deep_copy(d_ev, 0.0);
+      Kokkos::deep_copy(space, d_ev, 0.0);
       if (ev->eflag_atom && ((int) d_ecl.extent(0) < cap)) {
         d_ecl = decltype(d_ecl)();
         d_ecl = decltype(d_ecl)("pair:cluster_eatom", cap);
@@ -850,13 +850,18 @@ void PairCompactKokkos<DeviceType>::launch_cluster_kernel(LAMMPS *lmp, const Phy
                              Kokkos::RangePolicy<DeviceType>(0, cl.nslot), fe);
       }
       if (ev->eflag_global || ev->vflag_global) {
-        auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_ev);
+        // copy on the stream of the kernel and wait for that stream only:
+        // a copy without an execution space fences the whole device
+        if (h_ev.extent(0) == 0)
+          h_ev = Kokkos::View<double *, LMPPinnedHostType>("pair:cluster_ev_host", 8);
+        Kokkos::deep_copy(space, h_ev, d_ev);
+        space.fence("PairCompactKokkos::cluster_ev");
         if (ev->eflag_global) {
-          ev->eng_vdwl += h(0);
-          ev->eng_coul += h(1);
+          ev->eng_vdwl += h_ev(0);
+          ev->eng_coul += h_ev(1);
         }
         if (ev->vflag_global)
-          for (int k = 0; k < 6; k++) ev->virial[k] += h(2 + k);
+          for (int k = 0; k < 6; k++) ev->virial[k] += h_ev(2 + k);
       }
     }
   }
@@ -885,6 +890,22 @@ template <class DeviceType> void PairCompactKokkos<DeviceType>::join_cluster(LAM
     fs.d_fcl = cluster->d_fcl;
     Kokkos::parallel_for("PairCompactKokkos::cluster_scatter",
                          Kokkos::RangePolicy<DeviceType>(0, cluster->nslot), fs);
+    // global energies and virial of the step, ordered after the kernel by
+    // the event wait above
+    if (join_eflag || join_vflag) {
+      Kokkos::Cuda space;    // default instance
+      if (h_ev.extent(0) == 0)
+        h_ev = Kokkos::View<double *, LMPPinnedHostType>("pair:cluster_ev_host", 8);
+      Kokkos::deep_copy(space, h_ev, d_ev);
+      space.fence("PairCompactKokkos::join_cluster");
+      if (join_eflag) {
+        *join_eng_vdwl += h_ev(0);
+        *join_eng_coul += h_ev(1);
+      }
+      if (join_vflag)
+        for (int k = 0; k < 6; k++) join_virial[k] += h_ev(2 + k);
+      join_eflag = join_vflag = 0;
+    }
   }
 #endif
   (void) lmp;
@@ -907,8 +928,13 @@ void PairCompactKokkos<DeviceType>::launch(LAMMPS *lmp, NeighListKokkos<DeviceTy
     if (use_cluster) {
       const bool evflag =
           ev && (ev->eflag_global || ev->eflag_atom || ev->vflag_global || ev->vflag_atom);
-      // with pair/async, force-only steps of a verlet/kk run go to the second stream
-      const bool async = !evflag && lmp->kokkos->pair_async && lmp->kokkos->pair_async_allowed;
+      // with pair/async, steps of a verlet/kk run go to the second stream:
+      // force-only steps, and steps with global energies or virial if the
+      // style says where the join adds them (not with per-atom ones)
+      const bool ev_join = evflag && !ev->eflag_atom && !ev->vflag_atom && ev->eng_vdwl_join &&
+          ev->eng_coul_join && ev->virial_join;
+      const bool async = (!evflag || ev_join) && lmp->kokkos->pair_async &&
+          lmp->kokkos->pair_async_allowed;
       Kokkos::Cuda space;    // default instance
       if (async) {
         if (!async_state) async_state = std::make_shared<PairCompactAsyncState>();
@@ -922,10 +948,17 @@ void PairCompactKokkos<DeviceType>::launch(LAMMPS *lmp, NeighListKokkos<DeviceTy
                                                               : lmp->neighbor->skin / 3.0;
       cluster->prune(space, lmp->force->pair->cutforce + delta, delta);
       if (evflag)
-        launch_cluster<Physics, true>(lmp, physics, ev, space, false);
+        launch_cluster<Physics, true>(lmp, physics, ev, space, async);
       else
         launch_cluster<Physics, false>(lmp, physics, nullptr, space, async);
       if (async) {
+        join_eflag = evflag ? ev->eflag_global : 0;
+        join_vflag = evflag ? ev->vflag_global : 0;
+        if (evflag) {
+          join_eng_vdwl = ev->eng_vdwl_join;
+          join_eng_coul = ev->eng_coul_join;
+          join_virial = ev->virial_join;
+        }
         cudaEventRecord(async_state->ev_out, async_state->stream);
         lmp->kokkos->pair_async_join = [this, lmp]() { join_cluster(lmp); };
       }
