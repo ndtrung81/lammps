@@ -247,9 +247,11 @@ class BaseAmoeba {
     * \param fmp 10 fractional multipoles per atom
     * \param ev null or 7 sums over the grid, see k_pme_convolution_ev
     * \param fphi null or 20 values per atom
+    * \param fmp2 null or a second set of multipoles, then ev is for the interaction of both
+    *             sets, and fphi must be null
     * \return false if not available, then nothing was computed **/
   bool compute_pme_mpole(const PMEGrid &g, const double *frac, const int *igrid,
-                         double **fmp, double *ev, double **fphi);
+                         double **fmp, double *ev, double **fphi, double **fmp2=nullptr);
 
   /// Reciprocal space potentials of the induced dipoles, only for a single MPI rank
   /** uind and uinp must be on the device already, the grid and the B-splines are those
@@ -363,6 +365,7 @@ class BaseAmoeba {
   /// Per-atom input and output, and sums over the rows of the grid
   UCL_Vector<numtyp4,numtyp4> _pme_frac;
   UCL_Vector<numtyp,numtyp> _pme_fmp, _pme_fphi;
+  UCL_D_Vec<numtyp> _pme_fmp2;    ///< view of the second set of multipoles in _pme_fmp
   UCL_Vector<acctyp,acctyp> _pme_ev;
 
   int _end_command_queue;
@@ -451,7 +454,8 @@ class BaseAmoeba {
                    const int numel, const int version);
   void pme_splines(const double *frac, const int *igrid, const int bsorder);
   bool pme_solve(const PMEGrid &g, FFT3d &fft, UCL_Vector<numtyp,numtyp> &qfac,
-                 UCL_Vector<numtyp,numtyp> &vfac, const bool ev, const bool backward);
+                 UCL_Vector<numtyp,numtyp> &vfac, const bool ev, const bool backward,
+                 const bool two=false);
   void pme_sum_ev(const PMEGrid &g, double *ev);
   bool pme_fail(const char *msg);
   template <class vec_t> void pme_resize(vec_t &vec, const int n, const enum UCL_MEMOPT host_opt,

@@ -227,6 +227,7 @@ void BaseAmoebaT::clear_atomic() {
   _pme_vfac2.clear();
   _pme_fft2.clear();
   _pme_frac.clear();
+  _pme_fmp2.clear();
   _pme_fmp.clear();
   _pme_fphi.clear();
   _pme_ev.clear();
@@ -879,20 +880,21 @@ void BaseAmoebaT::pme_splines(const double *frac, const int *igrid, const int bs
 template <class numtyp, class acctyp>
 bool BaseAmoebaT::pme_solve(const PMEGrid &g, FFT3d &fft, UCL_Vector<numtyp,numtyp> &qfac,
                             UCL_Vector<numtyp,numtyp> &vfac, const bool ev,
-                            const bool backward) {
+                            const bool backward, const bool two) {
   if (!fft.compute(&_pme_grid.begin(),true)) return pme_fail("FFT on the GPU failed");
 
   const int BX=block_size();
   if (ev) {
     int nx=g.nx, ny=g.ny, nz=g.nz;
     const int nrow=ny*nz;
+    int itwo=two ? 1 : 0;
     numtyp r00=g.recip[0][0], r01=g.recip[0][1], r02=g.recip[0][2];
     numtyp r10=g.recip[1][0], r11=g.recip[1][1], r12=g.recip[1][2];
     numtyp r20=g.recip[2][0], r21=g.recip[2][1], r22=g.recip[2][2];
     pme_resize(_pme_ev,7*nrow,UCL_READ_ONLY,UCL_WRITE_ONLY);
     k_pme_convolution_ev.set_size(static_cast<int>(ceil(static_cast<double>(nrow)/BX)),BX);
     k_pme_convolution_ev.run(&_pme_grid, &qfac, &vfac, &_pme_ev, &nx, &ny, &nz,
-                             &r00, &r01, &r02, &r10, &r11, &r12, &r20, &r21, &r22);
+                             &r00, &r01, &r02, &r10, &r11, &r12, &r20, &r21, &r22, &itwo);
   } else {
     int numel=g.nx*g.ny*g.nz;
     k_pme_convolution.set_size(static_cast<int>(ceil(static_cast<double>(numel)/BX)),BX);
@@ -919,7 +921,7 @@ void BaseAmoebaT::pme_sum_ev(const PMEGrid &g, double *ev) {
 
 template <class numtyp, class acctyp>
 bool BaseAmoebaT::compute_pme_mpole(const PMEGrid &g, const double *frac, const int *igrid,
-                                    double **fmp, double *ev, double **fphi) {
+                                    double **fmp, double *ev, double **fphi, double **fmp2) {
   if (g.order>PME_MAX_ORDER || g.order<4) return false;
   if (!pme_setup(g.nx,g.ny,g.nz,_pme_fft)) return false;
 
@@ -931,21 +933,33 @@ bool BaseAmoebaT::compute_pme_mpole(const PMEGrid &g, const double *frac, const 
   else ucl_device->sync();
 
   int ainum=ans->inum();
-  pme_resize(_pme_fmp,10*_max_thetai_size,UCL_WRITE_ONLY,UCL_READ_ONLY);
+  pme_resize(_pme_fmp,(fmp2 ? 20 : 10)*_max_thetai_size,UCL_WRITE_ONLY,UCL_READ_ONLY);
   pme_resize(_pme_fphi,40*_max_thetai_size,UCL_READ_ONLY,UCL_WRITE_ONLY);
   for (int i=0; i<ainum; i++)
     for (int m=0; m<10; m++) _pme_fmp[10*i+m]=fmp[i][m];
-  _pme_fmp.update_device(10*ainum,true);
+  if (fmp2)
+    for (int i=0; i<ainum; i++)
+      for (int m=0; m<10; m++) _pme_fmp[10*(ainum+i)+m]=fmp2[i][m];
+  _pme_fmp.update_device((fmp2 ? 20 : 10)*ainum,true);
 
   const int BX=block_size();
   const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/BX));
 
+  int second=0;
   _pme_grid.zero(numel);
   k_pme_grid_mpole.set_size(GX,BX);
   k_pme_grid_mpole.run(&_pme_fmp, &_thetai1, &_thetai2, &_thetai3, &_igrid, &_pme_grid,
-                       &_bsorder, &ainum, &nx, &ny, &nz);
+                       &_bsorder, &ainum, &nx, &ny, &nz, &second);
 
-  if (!pme_solve(g,_pme_fft,_pme_qfac,_pme_vfac,ev!=nullptr,fphi!=nullptr)) return false;
+  if (fmp2) {
+    second=1;
+    _pme_fmp2.view_offset(10*ainum,_pme_fmp.device);
+    k_pme_grid_mpole.run(&_pme_fmp2, &_thetai1, &_thetai2, &_thetai3, &_igrid, &_pme_grid,
+                         &_bsorder, &ainum, &nx, &ny, &nz, &second);
+  }
+
+  if (!pme_solve(g,_pme_fft,_pme_qfac,_pme_vfac,ev!=nullptr,fphi!=nullptr,fmp2!=nullptr))
+    return false;
 
   if (fphi) {
     k_pme_fphi_mpole.set_size(GX,BX);

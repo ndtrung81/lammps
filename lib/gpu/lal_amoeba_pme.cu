@@ -275,7 +275,8 @@ __kernel void k_pme_bspline(const __global numtyp4 *restrict frac,
 }
 
 /* ----------------------------------------------------------------------
-   pme_grid_mpole = spread fractional multipoles onto the real part of the grid
+   pme_grid_mpole = spread fractional multipoles onto the real part of the grid,
+                    or onto the imaginary part with second != 0
    fmp = 10 values per atom
 ------------------------------------------------------------------------- */
 
@@ -286,7 +287,8 @@ __kernel void k_pme_grid_mpole(const __global numtyp *restrict fmp,
                                const __global int *restrict igrid,
                                __global numtyp2 *restrict grid,
                                const int bsorder, const int inum,
-                               const int nx, const int ny, const int nz)
+                               const int nx, const int ny, const int nz,
+                               const int second)
 {
   int ii=GLOBAL_ID_X;
 
@@ -317,7 +319,9 @@ __kernel void k_pme_grid_mpole(const __global numtyp *restrict fmp,
         for (int ib=0; ib<bsorder; ib++) {
           const numtyp4 t = thetai1[istart+ib];
           __global numtyp2 *g = &grid[row + pme_wrap(ix0+ib,nx)];
-          atomicAdd(&g->x, term0*t.x + term1*t.y + term2*t.z);
+          const numtyp val = term0*t.x + term1*t.y + term2*t.z;
+          if (second) atomicAdd(&g->y, val);
+          else atomicAdd(&g->x, val);
         }
       }
     }
@@ -369,6 +373,9 @@ __kernel void k_pme_grid_coeff(const __global numtyp4 *restrict frac,
      ev[0]   = sum qfac*S2
      ev[1-6] = sum vfac*S2 * (hx*hx, hy*hy, hz*hz, hx*hy, hx*hz, hy*hz)
    one work item per row of the grid, the host adds up the rows
+   with two != 0, the real and imaginary part of the grid before the FFT were two
+   different grids A and B: S2 = Re(A*conj(B)), and the grid is not changed.
+   A and B are real, so that grid(h)*grid(-h) = |A|^2 - |B|^2 + 2i*Re(A*conj(B))
 ------------------------------------------------------------------------- */
 
 __kernel void k_pme_convolution_ev(__global numtyp2 *restrict grid,
@@ -378,7 +385,8 @@ __kernel void k_pme_convolution_ev(__global numtyp2 *restrict grid,
                                    const int nx, const int ny, const int nz,
                                    const numtyp r00, const numtyp r01, const numtyp r02,
                                    const numtyp r10, const numtyp r11, const numtyp r12,
-                                   const numtyp r20, const numtyp r21, const numtyp r22)
+                                   const numtyp r20, const numtyp r21, const numtyp r22,
+                                   const int two)
 {
   int row=GLOBAL_ID_X;
 
@@ -387,6 +395,10 @@ __kernel void k_pme_convolution_ev(__global numtyp2 *restrict grid,
     const int j = row-k*ny;
     const numtyp r2 = (j >= (ny+1)/2) ? j-ny : j;
     const numtyp r3 = (k >= (nz+1)/2) ? k-nz : k;
+
+    // first grid point of the row with the opposite wave vectors
+
+    const int rowm = ((k ? nz-k : 0)*ny + (j ? ny-j : 0))*nx;
 
     acctyp sum[7];
     for (int m=0; m<7; m++) sum[m]=(acctyp)0;
@@ -400,7 +412,11 @@ __kernel void k_pme_convolution_ev(__global numtyp2 *restrict grid,
 
       numtyp2 g = grid[n];
       const numtyp q = qfac[n];
-      const numtyp struc2 = g.x*g.x + g.y*g.y;
+      numtyp struc2;
+      if (two) {
+        const numtyp2 gm = grid[rowm + (i ? nx-i : 0)];
+        struc2 = (numtyp)0.5*(g.x*gm.y + g.y*gm.x);
+      } else struc2 = g.x*g.x + g.y*g.y;
       const numtyp vterm = vfac[n]*struc2;
       sum[0] += q*struc2;
       sum[1] += h1*h1*vterm;
@@ -409,9 +425,11 @@ __kernel void k_pme_convolution_ev(__global numtyp2 *restrict grid,
       sum[4] += h1*h2*vterm;
       sum[5] += h1*h3*vterm;
       sum[6] += h2*h3*vterm;
-      g.x *= q;
-      g.y *= q;
-      grid[n] = g;
+      if (!two) {
+        g.x *= q;
+        g.y *= q;
+        grid[n] = g;
+      }
     }
 
     for (int m=0; m<7; m++) ev[7*row+m] = sum[m];

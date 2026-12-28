@@ -879,7 +879,7 @@ bool HippoT::compute_mpole_kspace(const typename BaseAmoeba<numtyp,acctyp>::PMEG
 
   const int BX=this->block_size();
   const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/BX));
-  int dipole=0;
+  int dipole=0, second=0;
   k_fmp.set_size(GX,BX);
   k_fmp.run(&this->atom->extra, &_tq_mat, &_tq_fmp, &ainum, &_nall, &dipole);
 
@@ -887,7 +887,7 @@ bool HippoT::compute_mpole_kspace(const typename BaseAmoeba<numtyp,acctyp>::PMEG
   this->k_pme_grid_mpole.set_size(GX,BX);
   this->k_pme_grid_mpole.run(&_tq_fmp, &this->_thetai1, &this->_thetai2, &this->_thetai3,
                              &this->_igrid, &this->_pme_grid, &this->_bsorder, &ainum,
-                             &nx, &ny, &nz);
+                             &nx, &ny, &nz, &second);
 
   if (!this->pme_solve(g,this->_pme_fft,this->_pme_qfac,this->_pme_vfac,false,true))
     return false;
@@ -969,14 +969,14 @@ bool HippoT::compute_polar_kspace(const typename BaseAmoeba<numtyp,acctyp>::PMEG
   // virial of the multipoles and induced dipoles on the grid
 
   if (evgrid) {
-    int dipole=1;
+    int dipole=1, second=0;
     k_fmp.set_size(GX,BX);
     k_fmp.run(&this->atom->extra, &_tq_mat, &_tq_fmp, &ainum, &_nall, &dipole);
     this->_pme_grid.zero(numel);
     this->k_pme_grid_mpole.set_size(GX,BX);
     this->k_pme_grid_mpole.run(&_tq_fmp, &this->_thetai1, &this->_thetai2, &this->_thetai3,
                                &this->_igrid, &this->_pme_grid, &this->_bsorder, &ainum,
-                               &nx, &ny, &nz);
+                               &nx, &ny, &nz, &second);
     if (!this->pme_solve(g,this->_pme_fft,this->_pme_qfac,this->_pme_vfac,true,false))
       return false;
     this->pme_sum_ev(g,evgrid);

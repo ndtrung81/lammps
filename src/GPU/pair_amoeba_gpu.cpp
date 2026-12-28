@@ -69,6 +69,8 @@ PairAmoebaGPU::PairAmoebaGPU(LAMMPS *lmp) : PairAmoeba(lmp), gpu_mode(GPU_FORCE)
   precompute_done = false;
   solver_owner_current = false;
   solver_owner_valid = false;
+  pme_ready = false;
+  pme_vfac_version = -1;
 
   gpu_hal_ready = true;
   gpu_repulsion_ready = false;         // always false for AMOEBA
@@ -395,8 +397,9 @@ void PairAmoebaGPU::induce()
   // allocate memory and make early host-device transfers
   // must be done before the first ufield0c
   // NOTE: this is for ic_kspace, and thetai[1-3]
+  // not needed if multipole_grid() has done this already
 
-  if (ic_kspace)
+  if (ic_kspace && !pme_ready)
     amoeba_gpu_precompute_kspace(atom->nlocal, bsorder, thetai1, thetai2,
                                  thetai3, igrid,
                                  ic_kspace->nzlo_out, ic_kspace->nzhi_out,
@@ -1061,7 +1064,10 @@ void PairAmoebaGPU::ufield0c(double **field, double **fieldp)
     kspace_on_gpu = amoeba_gpu_compute_umutual1(nfft1, nfft2, nfft3, qfac, qfac_version, a, term);
   }
 
-  if (polar_kspace_flag && !kspace_on_gpu) umutual1(field,fieldp);
+  if (polar_kspace_flag && !kspace_on_gpu) {
+    host_splines();
+    umutual1(field,fieldp);
+  }
   time2 = platform::walltime();
 
   // add the self-energy portion of the mutual field
@@ -1429,701 +1435,179 @@ void PairAmoebaGPU::polar_real()
 }
 
 /* ----------------------------------------------------------------------
-   polar_kspace = KSpace portion of induced dipole polarization
-   adapted from Tinker eprecip1() routine
-   same as PairAmoeba, except that fphi_uind() is reimplemented here
- ------------------------------------------------------------------------- */
+   position of the owned atoms in the grid of the current solver, see bspline_fill()
+------------------------------------------------------------------------- */
 
-void PairAmoebaGPU::polar_kspace()
+void PairAmoebaGPU::pme_atoms()
 {
-  int i,j,k,m,n;
-  int nhalf1,nhalf2,nhalf3;
-  int nxlo,nxhi,nylo,nyhi,nzlo,nzhi;
-  int j1,j2,j3;
-  int ix,iy,iz;
-  double eterm,felec;
-  double r1,r2,r3;
-  double h1,h2,h3;
-  double f1,f2,f3;
-  double xix,yix,zix;
-  double xiy,yiy,ziy;
-  double xiz,yiz,ziz;
-  double vxx,vyy,vzz;
-  double vxy,vxz,vyz;
-  double volterm,denom;
-  double hsq,expterm;
-  double term,pterm;
-  double vterm,struc2;
-  double tep[3];
-  double fix[3],fiy[3],fiz[3];
-  double cphid[4],cphip[4];
-  double a[3][3];    // indices not flipped vs Fortran
-
-  bool gpu_fphi_mpole_ready = true;
-
-  // indices into the electrostatic field array
-  // decremented by 1 versus Fortran
-
-  int deriv1[10] = {1, 4, 7, 8, 10, 15, 17, 13, 14, 19};
-  int deriv2[10] = {2, 7, 5, 9, 13, 11, 18, 15, 19, 16};
-  int deriv3[10] = {3, 8, 9, 6, 14, 16, 12, 19, 17, 18};
-
-  // return if the Ewald coefficient is zero
-
-  if (aewald < 1.0e-6) return;
-
-  // owned atoms
-
+  const double eps = 1.0e-8;
+  const int nlocal = atom->nlocal;
   double **x = atom->x;
-  double **f = atom->f;
-  int nlocal = atom->nlocal;
+  const int nfft[3] = {nfft1, nfft2, nfft3};
+  double lamda[3];
 
-  double volbox = domain->prd[0] * domain->prd[1] * domain->prd[2];
-  pterm = pow((MY_PI/aewald),2.0);
-  volterm = MY_PI * volbox;
+  if ((int) pme_frac.size() < 4*nlocal) {
+    pme_frac.resize(4*nlocal);
+    pme_igrid.resize(4*nlocal);
+  }
 
-  // initialize variables required for the scalar summation
+  for (int i = 0; i < nlocal; i++) {
+    domain->x2lamda(x[i],lamda);
+    for (int m = 0; m < 3; m++) {
+      const double fr = nfft[m] * lamda[m];
+      const int ifr = static_cast<int> (fr-eps);
+      pme_frac[4*i+m] = fr - ifr;
+      pme_igrid[4*i+m] = ifr;
+    }
+    pme_frac[4*i+3] = 0.0;
+    pme_igrid[4*i+3] = 0;
+  }
+}
 
-  felec = electric / am_dielectric;
+/* ----------------------------------------------------------------------
+   pre-factors for the virial of the electrostatic grids, they belong to qfac
+------------------------------------------------------------------------- */
 
-  // remove scalar sum virial from prior multipole FFT
-  // can only do this if multipoles were computed with same aeewald = apewald
-  // else need to re-compute it via new long-range solve
+void PairAmoebaGPU::pme_virial_factors()
+{
+  if (pme_vfac_version == qfac_version) return;
+  pme_vfac.resize((size_t) nfft1*nfft2*nfft3);
 
-  nfft1 = p_kspace->nx;
-  nfft2 = p_kspace->ny;
-  nfft3 = p_kspace->nz;
-  bsorder = p_kspace->order;
+  const double pterm = (MY_PI/aewald) * (MY_PI/aewald);
+  int m = 0;
+  for (int k = 0; k < nfft3; k++) {
+    const double r3 = (k >= (nfft3+1)/2) ? k-nfft3 : k;
+    for (int j = 0; j < nfft2; j++) {
+      const double r2 = (j >= (nfft2+1)/2) ? j-nfft2 : j;
+      for (int i = 0; i < nfft1; i++) {
+        const double r1 = (i >= (nfft1+1)/2) ? i-nfft1 : i;
+        const double h1 = recip[0][0]*r1 + recip[0][1]*r2 + recip[0][2]*r3;
+        const double h2 = recip[1][0]*r1 + recip[1][1]*r2 + recip[1][2]*r3;
+        const double h3 = recip[2][0]*r1 + recip[2][1]*r2 + recip[2][2]*r3;
+        const double hsq = h1*h1 + h2*h2 + h3*h3;
+        pme_vfac[m] = (qfac[m] == 0.0) ? 0.0 : qfac[m] * (2.0/hsq) * (1.0 + pterm*hsq);
+        m++;
+      }
+    }
+  }
+  pme_vfac_version = qfac_version;
+}
 
-  nhalf1 = (nfft1+1) / 2;
-  nhalf2 = (nfft2+1) / 2;
-  nhalf3 = (nfft3+1) / 2;
+/* ----------------------------------------------------------------------
+   convert the sums over the grid to the virial, see multipole_grid()
+------------------------------------------------------------------------- */
 
-  nxlo = p_kspace->nxlo_fft;
-  nxhi = p_kspace->nxhi_fft;
-  nylo = p_kspace->nylo_fft;
-  nyhi = p_kspace->nyhi_fft;
-  nzlo = p_kspace->nzlo_fft;
-  nzhi = p_kspace->nzhi_fft;
+void PairAmoebaGPU::pme_virial(const double *ev, double *vir) const
+{
+  const double scale = 0.5 * electric / am_dielectric;
+  for (int m = 0; m < 6; m++) vir[m] = scale * ev[m+1];
+  for (int m = 0; m < 3; m++) vir[m] -= scale * ev[0];
+}
 
-  // use previous results or compute new qfac and convolution
+/* ----------------------------------------------------------------------
+   compute the B-splines on the host, if it was only done on the GPU
+   needed when the GPU library cannot continue with the reciprocal space solvers
+------------------------------------------------------------------------- */
 
-  if (aewald == aeewald) {
-    vxx = -vmsave[0];
-    vyy = -vmsave[1];
-    vzz = -vmsave[2];
-    vxy = -vmsave[3];
-    vxz = -vmsave[4];
-    vyz = -vmsave[5];
+void PairAmoebaGPU::host_splines()
+{
+  if (!pme_ready) return;
+  pme_ready = false;
+  bspline_fill();
+  amoeba_gpu_precompute_kspace(atom->nlocal, bsorder, thetai1, thetai2,
+                              thetai3, igrid,
+                              ic_kspace->nzlo_out, ic_kspace->nzhi_out,
+                              ic_kspace->nylo_out, ic_kspace->nyhi_out,
+                              ic_kspace->nxlo_out, ic_kspace->nxhi_out);
+}
 
-  } else {
+/* ----------------------------------------------------------------------
+   grid part of multipole_kspace()
+   the GPU library can do it for a single MPI rank, if all electrostatic
+   grids have the same Ewald coefficient and spline order (the default)
+------------------------------------------------------------------------- */
 
-    // setup stencil size and B-spline coefficients
+void PairAmoebaGPU::multipole_grid(double *vir)
+{
+  pme_ready = false;
+
+  if ((comm->nprocs == 1) && (poltyp == MUTUAL) && polar_rspace_flag && polar_kspace_flag &&
+      gpu_umutual2b_ready && gpu_polar_real_ready && (aeewald == apewald) &&
+      (m_kspace->order == p_kspace->order)) {
 
     moduli();
-    bspline_fill();
+    compute_qfac();
+    if (vflag_global) pme_virial_factors();
+    pme_atoms();
 
-    // allocate memory and make early host-device transfers
-
-    // NOTE: this is for p_kspace, and igrid and thetai[1-3] are filled by bpsline_fill
-    if (gpu_fphi_mpole_ready) {
-       amoeba_gpu_precompute_kspace(atom->nlocal, bsorder,
-                                    thetai1, thetai2, thetai3, igrid,
-                                    p_kspace->nzlo_out, p_kspace->nzhi_out,
-                                    p_kspace->nylo_out, p_kspace->nyhi_out,
-                                    p_kspace->nxlo_out, p_kspace->nxhi_out);
-    }
-
-
-    // convert Cartesian multipoles to fractional coordinates
-
-    cmp_to_fmp(cmp,fmp);
-
-    // gridpre = my portion of 3d grid in brick decomp w/ ghost values
-
-    auto ***gridpre = (FFT_SCALAR ***) p_kspace->zero();
-
-    // map atoms to grid
-
-    grid_mpole(fmp,gridpre);
-
-    // pre-convolution operations including forward FFT
-    // gridfft = my portion of complex 3d grid in FFT decomp as 1d vector
-
-    FFT_SCALAR *gridfft = p_kspace->pre_convolution();
-
-    // ---------------------
-    // convolution operation
-    // ---------------------
-
-    // zero virial accumulation variables
-
-    vxx = vyy = vzz = vxy = vxz = vyz = 0.0;
-
-    // perform convolution on K-space points I own
-
-    m = n = 0;
-    for (k = nzlo; k <= nzhi; k++) {
-      for (j = nylo; j <= nyhi; j++) {
-        for (i = nxlo; i <= nxhi; i++) {
-          r1 = (i >= nhalf1) ? i-nfft1 : i;
-          r2 = (j >= nhalf2) ? j-nfft2 : j;
-          r3 = (k >= nhalf3) ? k-nfft3 : k;
-          h1 = recip[0][0]*r1 + recip[0][1]*r2 + recip[0][2]*r3;  // matvec
-          h2 = recip[1][0]*r1 + recip[1][1]*r2 + recip[1][2]*r3;
-          h3 = recip[2][0]*r1 + recip[2][1]*r2 + recip[2][2]*r3;
-          hsq = h1*h1 + h2*h2 + h3*h3;
-          term = -pterm * hsq;
-          expterm = 0.0;
-          if (term > -50.0 && hsq != 0.0) {
-            denom = volterm*hsq*bsmod1[i]*bsmod2[j]*bsmod3[k];
-            if (hsq) expterm = exp(term) / denom;
-            struc2 = gridfft[n]*gridfft[n] + gridfft[n+1]*gridfft[n+1];
-            eterm = 0.5 * felec * expterm * struc2;
-            vterm = (2.0/hsq) * (1.0-term) * eterm;
-            vxx -= h1*h1*vterm - eterm;
-            vyy -= h2*h2*vterm - eterm;
-            vzz -= h3*h3*vterm - eterm;
-            vxy -= h1*h2*vterm;
-            vxz -= h1*h3*vterm;
-            vyz -= h2*h3*vterm;
-          }
-
-          expterm = qfac[m++];
-          gridfft[n] *= expterm;
-          gridfft[n+1] *= expterm;
-          n += 2;
-        }
-      }
-    }
-
-    // post-convolution operations including backward FFT
-    // gridppost = my portion of 3d grid in brick decomp w/ ghost values
-
-    auto ***gridpost = (FFT_SCALAR ***) p_kspace->post_convolution();
-
-    // get potential
-
-    if (!gpu_fphi_mpole_ready) {
-      fphi_mpole(gridpost,fphi);
-
-      for (i = 0; i < nlocal; i++) {
-        for (k = 0; k < 20; k++)
-          fphi[i][k] *= felec;
-      }
-
-    } else {
-      void* fphi_pinned = nullptr;
-      amoeba_gpu_fphi_mpole(gridpost, &fphi_pinned, felec);
-      if (acc_float) {
-        auto *_fphi_ptr = (float *)fphi_pinned;
-        for (int i = 0; i < nlocal; i++) {
-          int idx = i;
-          for (int m = 0; m < 20; m++) {
-            fphi[i][m] = _fphi_ptr[idx];
-            idx += nlocal;
-          }
-        }
-      } else {
-        auto *_fphi_ptr = (double *)fphi_pinned;
-        for (int i = 0; i < nlocal; i++) {
-          int idx = i;
-          for (int m = 0; m < 20; m++) {
-            fphi[i][m] = _fphi_ptr[idx];
-            idx += nlocal;
-          }
-        }
-      }
-    }
-
-    // convert field from fractional to Cartesian
-
-    fphi_to_cphi(fphi,cphi);
-  }
-
-  // convert Cartesian induced dipoles to fractional coordinates
-
-  for (i = 0; i < 3; i++) {
-    a[0][i] = nfft1 * recip[0][i];
-    a[1][i] = nfft2 * recip[1][i];
-    a[2][i] = nfft3 * recip[2][i];
-  }
-
-  for (i = 0; i < nlocal; i++) {
-    for (j = 0; j < 3; j++) {
-      fuind[i][j] = a[j][0]*uind[i][0] + a[j][1]*uind[i][1] + a[j][2]*uind[i][2];
-      fuinp[i][j] = a[j][0]*uinp[i][0] + a[j][1]*uinp[i][1] + a[j][2]*uinp[i][2];
+    const int ngrid[3] = {nfft1, nfft2, nfft3};
+    double ev[7];
+    pme_ready = amoeba_gpu_pme_mpole(ngrid, bsorder, qfac, pme_vfac.data(), qfac_version, recip,
+                                    pme_frac.data(), pme_igrid.data(), fmp,
+                                    vflag_global ? ev : nullptr, fphi, nullptr);
+    if (pme_ready) {
+      for (int m = 0; m < 6; m++) vir[m] = 0.0;
+      if (vflag_global) pme_virial(ev,vir);
+      return;
     }
   }
 
-  // gridpre2 = my portion of 4d grid in brick decomp w/ ghost values
+  PairAmoeba::multipole_grid(vir);
+}
 
-  auto ****gridpre2 = (FFT_SCALAR ****) pc_kspace->zero();
+/* ----------------------------------------------------------------------
+   grid part of polar_kspace()
+   polar_real() was called before, so that uind and uinp are on the GPU
+------------------------------------------------------------------------- */
 
-  // map 2 values to grid
-
-  grid_uind(fuind,fuinp,gridpre2);
-
-  // pre-convolution operations including forward FFT
-  // gridfft = my portion of complex 3d grid in FFT decomposition
-
-  FFT_SCALAR *gridfft = pc_kspace->pre_convolution();
-
-  // ---------------------
-  // convolution operation
-  // ---------------------
-
-  // use qfac values from above or from induce()
-
-  m = n = 0;
-  for (k = nzlo; k <= nzhi; k++) {
-    for (j = nylo; j <= nyhi; j++) {
-      for (i = nxlo; i <= nxhi; i++) {
-        term = qfac[m++];
-        gridfft[n] *= term;
-        gridfft[n+1] *= term;
-        n += 2;
-      }
+void PairAmoebaGPU::polar_grid()
+{
+  if (pme_ready) {
+    const int ngrid[3] = {nfft1, nfft2, nfft3};
+    double a[3][3];
+    for (int j = 0; j < 3; j++) {
+      a[0][j] = nfft1 * recip[0][j];
+      a[1][j] = nfft2 * recip[1][j];
+      a[2][j] = nfft3 * recip[2][j];
     }
+    if (amoeba_gpu_pme_uind(ngrid, bsorder, qfac, qfac_version, recip, a, fphid, fphip, fphidp))
+      return;
+    host_splines();
   }
 
-  // post-convolution operations including backward FFT
-  // gridppost = my portion of 4d grid in brick decomp w/ ghost values
+  PairAmoeba::polar_grid();
+}
 
-  auto ****gridpost = (FFT_SCALAR ****) pc_kspace->post_convolution();
+/* ----------------------------------------------------------------------
+   virial of the multipoles on the grid, for polar_kspace()
+   between the multipoles with uinp, which are in cmp and fmp, and those with uind
+   cphidp is not used any more in this step
+------------------------------------------------------------------------- */
 
-  // get potential
+void PairAmoebaGPU::polar_grid_virial(double *vir)
+{
+  if (pme_ready) {
+    const int nlocal = atom->nlocal;
+    double **fmp2 = cphidp;
+    for (int i = 0; i < nlocal; i++)
+      for (int j = 0; j < 3; j++) cmp[i][j+1] += uind[i][j] - uinp[i][j];
+    cmp_to_fmp(cmp,fmp2);
 
-  fphi_uind(gridpost,fphid,fphip,fphidp);
-
-  // TODO: port the remaining loops to the GPU
-
-  for (i = 0; i < nlocal; i++) {
-    for (j = 1; j < 10; j++) {
-      fphid[i][j] = felec * fphid[i][j];
-      fphip[i][j] = felec * fphip[i][j];
-    }
-    for (j = 0; j < 20; j++)
-      fphidp[i][j] = felec * fphidp[i][j];
-  }
-
-  // increment the dipole polarization gradient contributions
-
-  for (i = 0; i < nlocal; i++) {
-    f1 = 0.0;
-    f2 = 0.0;
-    f3 = 0.0;
-    for (k = 0; k < 3; k++) {
-      j1 = deriv1[k+1];
-      j2 = deriv2[k+1];
-      j3 = deriv3[k+1];
-      f1 += (fuind[i][k]+fuinp[i][k])*fphi[i][j1];
-      f2 += (fuind[i][k]+fuinp[i][k])*fphi[i][j2];
-      f3 += (fuind[i][k]+fuinp[i][k])*fphi[i][j3];
-      if (poltyp == MUTUAL) {
-        f1 += fuind[i][k]*fphip[i][j1] + fuinp[i][k]*fphid[i][j1];
-        f2 += fuind[i][k]*fphip[i][j2] + fuinp[i][k]*fphid[i][j2];
-        f3 += fuind[i][k]*fphip[i][j3] + fuinp[i][k]*fphid[i][j3];
-      }
-    }
-    for (k = 0; k < 10; k++) {
-      f1 += fmp[i][k]*fphidp[i][deriv1[k]];
-      f2 += fmp[i][k]*fphidp[i][deriv2[k]];
-      f3 += fmp[i][k]*fphidp[i][deriv3[k]];
-    }
-    f1 *= 0.5 * nfft1;
-    f2 *= 0.5 * nfft2;
-    f3 *= 0.5 * nfft3;
-    h1 = recip[0][0]*f1 + recip[0][1]*f2 + recip[0][2]*f3;
-    h2 = recip[1][0]*f1 + recip[1][1]*f2 + recip[1][2]*f3;
-    h3 = recip[2][0]*f1 + recip[2][1]*f2 + recip[2][2]*f3;
-    f[i][0] -= h1;
-    f[i][1] -= h2;
-    f[i][2] -= h3;
-  }
-
-  // set the potential to be the induced dipole average
-
-  for (i = 0; i < nlocal; i++) {
-    for (j = 0; j < 10; j++)
-      fphidp[i][j] *= 0.5;
-  }
-
-  fphi_to_cphi(fphidp,cphidp);
-
-  // get the fractional to Cartesian transformation matrix
-
-  //frac_to_cart();
-
-  // increment the dipole polarization virial contributions
-
-  for (i = 0; i < nlocal; i++) {
-    for (j = 1; j < 4; j++) {
-      cphid[j] = 0.0;
-      cphip[j] = 0.0;
-      for (k = 1; k < 4; k++) {
-        cphid[j] += ftc[j][k]*fphid[i][k];
-        cphip[j] += ftc[j][k]*fphip[i][k];
-      }
+    pme_virial_factors();
+    const int ngrid[3] = {nfft1, nfft2, nfft3};
+    double ev[7];
+    if (amoeba_gpu_pme_mpole(ngrid, bsorder, qfac, pme_vfac.data(), qfac_version, recip,
+                             nullptr, nullptr, fmp, ev, nullptr, fmp2)) {
+      pme_virial(ev,vir);
+      return;
     }
 
-    vxx -= cmp[i][1]*cphidp[i][1] +
-      0.5*((uind[i][0]+uinp[i][0])*cphi[i][1]);
-    vyy -= cmp[i][2]*cphidp[i][2] +
-      0.5*((uind[i][1]+uinp[i][1])*cphi[i][2]);
-    vzz -= cmp[i][3]*cphidp[i][3] +
-      0.5*((uind[i][2]+uinp[i][2])*cphi[i][3]);
-    vxy -= 0.5*(cphidp[i][1]*cmp[i][2]+cphidp[i][2]*cmp[i][1]) +
-      0.25*((uind[i][1]+uinp[i][1])*cphi[i][1] +
-            (uind[i][0]+uinp[i][0])*cphi[i][2]);
-    vyz -= 0.5*(cphidp[i][2]*cmp[i][3]+cphidp[i][3]*cmp[i][2]) +
-      0.25*((uind[i][2]+uinp[i][2])*cphi[i][2] +
-            (uind[i][1]+uinp[i][1])*cphi[i][3]);
-    vxz -= 0.5*(cphidp[i][1]*cmp[i][3]+cphidp[i][3]*cmp[i][1]) +
-      0.25*((uind[i][2]+uinp[i][2])*cphi[i][1] +
-            (uind[i][0]+uinp[i][0])*cphi[i][3]);
-
-    vxx -= 2.0*cmp[i][4]*cphidp[i][4] + cmp[i][7]*cphidp[i][7] +
-      cmp[i][8]*cphidp[i][8];
-    vyy -= 2.0*cmp[i][5]*cphidp[i][5] + cmp[i][7]*cphidp[i][7] +
-      cmp[i][9]*cphidp[i][9];
-    vzz -= 2.0*cmp[i][6]*cphidp[i][6] + cmp[i][8]*cphidp[i][8] +
-      cmp[i][9]*cphidp[i][9];
-    vxy -= (cmp[i][4]+cmp[i][5])*cphidp[i][7] +
-      0.5*(cmp[i][7]*(cphidp[i][5]+cphidp[i][4]) +
-           cmp[i][8]*cphidp[i][9]+cmp[i][9]*cphidp[i][8]);
-    vyz -= (cmp[i][5]+cmp[i][6])*cphidp[i][9] +
-      0.5*(cmp[i][9]*(cphidp[i][5]+cphidp[i][6]) +
-           cmp[i][7]*cphidp[i][8]+cmp[i][8]*cphidp[i][7]);
-    vxz -= (cmp[i][4]+cmp[i][6])*cphidp[i][8] +
-      0.5*(cmp[i][8]*(cphidp[i][4]+cphidp[i][6]) +
-           cmp[i][7]*cphidp[i][9]+cmp[i][9]*cphidp[i][7]);
-
-    if (poltyp == MUTUAL) {
-      vxx -= 0.5 * (cphid[1]*uinp[i][0]+cphip[1]*uind[i][0]);
-      vyy -= 0.5 * (cphid[2]*uinp[i][1]+cphip[2]*uind[i][1]);
-      vzz -= 0.5 * (cphid[3]*uinp[i][2]+cphip[3]*uind[i][2]);
-      vxy -= 0.25 * (cphid[1]*uinp[i][1]+cphip[1]*uind[i][1] +
-                     cphid[2]*uinp[i][0]+cphip[2]*uind[i][0]);
-      vyz -= 0.25 * (cphid[2]*uinp[i][2]+cphip[2]*uind[i][2] +
-                     cphid[3]*uinp[i][1]+cphip[3]*uind[i][1]);
-      vxz -= 0.25 * (cphid[1]*uinp[i][2]+cphip[1]*uind[i][2] +
-                     cphid[3]*uinp[i][0]+cphip[3]*uind[i][0]);
-    }
+    for (int i = 0; i < nlocal; i++)
+      for (int j = 0; j < 3; j++) cmp[i][j+1] -= uind[i][j] - uinp[i][j];
+    host_splines();
   }
 
-
-  // resolve site torques then increment forces and virial
-
-  for (i = 0; i < nlocal; i++) {
-    tep[0] = cmp[i][3]*cphidp[i][2] - cmp[i][2]*cphidp[i][3] +
-      2.0*(cmp[i][6]-cmp[i][5])*cphidp[i][9] + cmp[i][8]*cphidp[i][7] +
-      cmp[i][9]*cphidp[i][5]- cmp[i][7]*cphidp[i][8] - cmp[i][9]*cphidp[i][6];
-    tep[1] = cmp[i][1]*cphidp[i][3] - cmp[i][3]*cphidp[i][1] +
-      2.0*(cmp[i][4]-cmp[i][6])*cphidp[i][8] + cmp[i][7]*cphidp[i][9] +
-      cmp[i][8]*cphidp[i][6] - cmp[i][8]*cphidp[i][4] - cmp[i][9]*cphidp[i][7];
-    tep[2] = cmp[i][2]*cphidp[i][1] - cmp[i][1]*cphidp[i][2] +
-      2.0*(cmp[i][5]-cmp[i][4])*cphidp[i][7] + cmp[i][7]*cphidp[i][4] +
-      cmp[i][9]*cphidp[i][8] - cmp[i][7]*cphidp[i][5] - cmp[i][8]*cphidp[i][9];
-
-    torque2force(i,tep,fix,fiy,fiz,f);
-
-    iz = zaxis2local[i];
-    ix = xaxis2local[i];
-    iy = yaxis2local[i];
-
-    xiz = x[iz][0] - x[i][0];
-    yiz = x[iz][1] - x[i][1];
-    ziz = x[iz][2] - x[i][2];
-    xix = x[ix][0] - x[i][0];
-    yix = x[ix][1] - x[i][1];
-    zix = x[ix][2] - x[i][2];
-    xiy = x[iy][0] - x[i][0];
-    yiy = x[iy][1] - x[i][1];
-    ziy = x[iy][2] - x[i][2];
-
-    vxx += xix*fix[0] + xiy*fiy[0] + xiz*fiz[0];
-    vyy += yix*fix[1] + yiy*fiy[1] + yiz*fiz[1];
-    vzz += zix*fix[2] + ziy*fiy[2] + ziz*fiz[2];
-    vxy += 0.5*(yix*fix[0] + yiy*fiy[0] + yiz*fiz[0] +
-                xix*fix[1] + xiy*fiy[1] + xiz*fiz[1]);
-    vyz += 0.5*(zix*fix[1] + ziy*fiy[1] + ziz*fiz[1] +
-                yix*fix[2] + yiy*fiy[2] + yiz*fiz[2]);
-    vxz += 0.5*(zix*fix[0] + ziy*fiy[0] + ziz*fiz[0] +
-                xix*fix[2] + xiy*fiy[2] + xiz*fiz[2]);
-  }
-
-  // account for dipole response terms in the OPT method
-
-  if (poltyp == OPT) {
-    for (i = 0; i < nlocal; i++) {
-      for (k = 0; k < optorder; k++) {
-        for (j = 1; j < 10; j++) {
-          fphid[i][j] = felec * fopt[i][k][j];
-          fphip[i][j] = felec * foptp[i][k][j];
-        }
-
-        for (m = 0; m < optorder-k; m++) {
-          for (j = 0; j < 3; j++) {
-            fuind[i][j] = a[0][j]*uopt[i][m][0] + a[1][j]*uopt[i][m][1] +
-              a[2][j]*uopt[i][m][2];
-            fuinp[i][j] = a[0][j]*uoptp[i][m][0] + a[1][j]*uoptp[i][m][1] +
-              a[2][j]*uoptp[i][m][2];
-          }
-
-          f1 = 0.0;
-          f2 = 0.0;
-          f3 = 0.0;
-
-          for (j = 0; j < 3; j++) {
-            j1 = deriv1[j+1];
-            j2 = deriv2[j+1];
-            j3 = deriv3[j+1];
-            f1 += fuind[i][j]*fphip[i][j1] + fuinp[i][j]*fphid[i][j1];
-            f2 += fuind[i][j]*fphip[i][j2] + fuinp[i][j]*fphid[i][j2];
-            f3 += fuind[i][j]*fphip[i][j3] + fuinp[i][j]*fphid[i][j3];
-          }
-
-          f1 *= 0.5 * nfft1;
-          f2 *= 0.5 * nfft2;
-          f3 *= 0.5 * nfft3;
-          h1 = recip[0][0]*f1 + recip[0][1]*f2 + recip[0][2]*f3;
-          h2 = recip[1][0]*f1 + recip[1][1]*f2 + recip[1][2]*f3;
-          h3 = recip[2][0]*f1 + recip[2][1]*f2 + recip[2][2]*f3;
-
-          f[i][0] -= copm[k+m+1]*h1;
-          f[i][1] -= copm[k+m+1]*h2;
-          f[i][2] -= copm[k+m+1]*h3;
-
-          for (j = 1; j < 4; j++) {
-            cphid[j] = 0.0;
-            cphip[j] = 0.0;
-            for (j1 = 1; j1 < 4; j1++) {
-              cphid[j] += ftc[j][j1]*fphid[i][j1];
-              cphip[j] += ftc[j][j1]*fphip[i][j1];
-            }
-          }
-
-          vxx -= 0.5*copm[k+m+1] *
-            (cphid[1]*uoptp[i][m][0] + cphip[1]*uopt[i][m][0]);
-          vyy -= 0.5*copm[k+m+1] *
-            (cphid[2]*uoptp[i][m][1]+ cphip[2]*uopt[i][m][1]);
-          vzz -= 0.5*copm[k+m+1] *
-            (cphid[3]*uoptp[i][m][2]+ cphip[3]*uopt[i][m][2]);
-          vxy -= 0.25*copm[k+m+1] *
-            (cphid[1]*uoptp[i][m][1]+ cphip[1]*uopt[i][m][1]+
-             cphid[2]*uoptp[i][m][0]+ cphip[2]*uopt[i][m][0]);
-          vyz -= 0.25*copm[k+m+1] *
-            (cphid[1]*uoptp[i][m][2]+ cphip[1]*uopt[i][m][2]+
-             cphid[3]*uoptp[i][m][0]+ cphip[3]*uopt[i][m][0]);
-          vxz -= 0.25*copm[k+m+1] *
-            (cphid[2]*uoptp[i][m][2]+ cphip[2]*uopt[i][m][2]+
-             cphid[3]*uoptp[i][m][1]+ cphip[3]*uopt[i][m][1]);
-        }
-      }
-    }
-  }
-
-  // the rest only computes the scalar sum part of the virial
-
-  if (!vflag_global) return;
-
-  // assign permanent and induced multipoles to the PME grid
-
-  for (i = 0; i < nlocal; i++) {
-    for (j = 1; j < 4; j++)
-      cmp[i][j] += uinp[i][j-1];
-  }
-
-  // convert Cartesian multipoles to fractional multipoles
-
-  cmp_to_fmp(cmp,fmp);
-
-  // gridpre = my portion of 3d grid in brick decomp w/ ghost values
-  // zeroed by zero()
-
-  auto ***gridpre = (FFT_SCALAR ***) p_kspace->zero();
-
-  // map atoms to grid
-
-  grid_mpole(fmp,gridpre);
-
-  // pre-convolution operations including forward FFT
-  // gridfft = my portion of complex 3d grid in FFT decomp as 1d vector
-
-  gridfft = p_kspace->pre_convolution();
-
-  // gridfft1 = copy of first FFT
-
-  int nfft_owned = p_kspace->nfft_owned;
-  memcpy(gridfft1,gridfft,2*nfft_owned*sizeof(FFT_SCALAR));
-
-  // assign induced dipoles to the PME grid
-
-  for (i = 0; i < nlocal; i++) {
-    for (j = 1; j < 4; j++)
-      cmp[i][j] += uind[i][j-1] - uinp[i][j-1];
-  }
-
-  // convert Cartesian multipoles to fractional multipoles
-
-  cmp_to_fmp(cmp,fmp);
-
-  // gridpre = my portion of 3d grid in brick decomp w/ ghost values
-  // zeroed by zero()
-
-  gridpre = (FFT_SCALAR ***) p_kspace->zero();
-
-  // map atoms to grid
-
-  grid_mpole(fmp,gridpre);
-
-  // pre-convolution operations including forward FFT
-  // gridfft1/2 = my portions of complex 3d grid in FFT decomp as 1d vectors
-
-  FFT_SCALAR *gridfft2 = p_kspace->pre_convolution();
-
-  // ---------------------
-  // convolution operation
-  // ---------------------
-
-  m = n = 0;
-  for (k = nzlo; k <= nzhi; k++) {
-    for (j = nylo; j <= nyhi; j++) {
-      for (i = nxlo; i <= nxhi; i++) {
-        r1 = (i >= nhalf1) ? i-nfft1 : i;
-        r2 = (j >= nhalf2) ? j-nfft2 : j;
-        r3 = (k >= nhalf3) ? k-nfft3 : k;
-        h1 = recip[0][0]*r1 + recip[0][1]*r2 + recip[0][2]*r3;  // matvec
-        h2 = recip[1][0]*r1 + recip[1][1]*r2 + recip[1][2]*r3;
-        h3 = recip[2][0]*r1 + recip[2][1]*r2 + recip[2][2]*r3;
-        hsq = h1*h1 + h2*h2 + h3*h3;
-        term = -pterm * hsq;
-        expterm = 0.0;
-        if (term > -50.0 && hsq != 0.0) {
-          denom = volterm*hsq*bsmod1[i]*bsmod2[j]*bsmod3[k];
-          expterm = exp(term) / denom;
-          struc2 = gridfft1[n]*gridfft2[n] + gridfft1[n+1]*gridfft2[n+1];
-          eterm = 0.5 * felec * expterm * struc2;
-          vterm = (2.0/hsq) * (1.0-term) * eterm;
-          vxx += h1*h1*vterm - eterm;
-          vyy += h2*h2*vterm - eterm;
-          vzz += h3*h3*vterm - eterm;
-          vxy += h1*h2*vterm;
-          vyz += h2*h3*vterm;
-          vxz += h1*h3*vterm;
-        }
-        n += 2;
-      }
-    }
-  }
-
-  // assign only the induced dipoles to the PME grid
-  // and perform the 3-D FFT forward transformation
-  // NOTE: why is there no inverse FFT in this section?
-
-  if (poltyp == DIRECT || poltyp == TCG) {
-
-    for (i = 0; i < nlocal; i++) {
-      for (j = 0; j < 10; j++)
-        cmp[i][j] = 0.0;
-      for (j = 1; j < 4; j++)
-        cmp[i][j] = uinp[i][j-1];
-    }
-
-    // convert Cartesian multipoles to fractional multipoles
-
-    cmp_to_fmp(cmp,fmp);
-
-    // gridpre = my portion of 3d grid in brick decomp w/ ghost values
-    // zeroed by zero()
-
-    auto ***gridpre = (FFT_SCALAR ***) p_kspace->zero();
-
-    // map atoms to grid
-
-    grid_mpole(fmp,gridpre);
-
-    // pre-convolution operations including forward FFT
-    // gridfft = my portion of complex 3d grid in FFT decomp as 1d vector
-
-    FFT_SCALAR *gridfft = p_kspace->pre_convolution();
-
-    // gridfft1 = copy of first FFT
-
-    int nfft_owned = p_kspace->nfft_owned;
-    memcpy(gridfft1,gridfft,2*nfft_owned*sizeof(FFT_SCALAR));
-
-    // assign ??? to the PME grid
-
-    for (i = 0; i < nlocal; i++) {
-      for (j = 1; j < 4; j++)
-        cmp[i][j] = uind[i][j-1];
-    }
-
-    // convert Cartesian multipoles to fractional multipoles
-
-    cmp_to_fmp(cmp,fmp);
-
-    // gridpre = my portion of 3d grid in brick decomp w/ ghost values
-
-    gridpre = (FFT_SCALAR ***) p_kspace->zero();
-
-    // map atoms to grid
-
-    grid_mpole(fmp,gridpre);
-
-    // pre-convolution operations including forward FFT
-    // gridfft = my portion of complex 3d grid in FFT decomp as 1d vector
-
-    FFT_SCALAR *gridfft2 = p_kspace->pre_convolution();
-
-    // ---------------------
-    // convolution operation
-    // ---------------------
-
-    m = n = 0;
-    for (k = nzlo; k <= nzhi; k++) {
-      for (j = nylo; j <= nyhi; j++) {
-        for (i = nxlo; i <= nxhi; i++) {
-          r1 = (i >= nhalf1) ? i-nfft1 : i;
-          r2 = (j >= nhalf2) ? j-nfft2 : j;
-          r3 = (k >= nhalf3) ? k-nfft3 : k;
-          h1 = recip[0][0]*r1 + recip[0][1]*r2 + recip[0][2]*r3;  // matvec
-          h2 = recip[1][0]*r1 + recip[1][1]*r2 + recip[1][2]*r3;
-          h3 = recip[2][0]*r1 + recip[2][1]*r2 + recip[2][2]*r3;
-          hsq = h1*h1 + h2*h2 + h3*h3;
-          term = -pterm * hsq;
-          expterm = 0.0;
-          if (term > -50.0 && hsq != 0.0) {
-            denom = volterm*hsq*bsmod1[i]*bsmod2[j]*bsmod3[k];
-            expterm = exp(term) / denom;
-            struc2 = gridfft1[n]*gridfft2[n] + gridfft1[n+1]*gridfft2[n+1];
-            eterm = 0.5 * felec * expterm * struc2;
-            vterm = (2.0/hsq) * (1.0-term) * eterm;
-            vxx += h1*h1*vterm - eterm;
-            vyy += h2*h2*vterm - eterm;
-            vzz += h3*h3*vterm - eterm;
-            vxy += h1*h2*vterm;
-            vyz += h2*h3*vterm;
-            vxz += h1*h3*vterm;
-          }
-          n += 2;
-        }
-      }
-    }
-  }
-
-  // increment the total internal virial tensor components
-
-  if (vflag_global) {
-    virpolar[0] -= vxx;
-    virpolar[1] -= vyy;
-    virpolar[2] -= vzz;
-    virpolar[3] -= vxy;
-    virpolar[4] -= vxz;
-    virpolar[5] -= vyz;
-  }
+  PairAmoeba::polar_grid_virial(vir);
 }
 
 /* ----------------------------------------------------------------------

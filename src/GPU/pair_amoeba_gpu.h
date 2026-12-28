@@ -46,7 +46,9 @@ class PairAmoebaGPU : public PairAmoeba {
   void umutual2b(double **, double **) override;
   void ufield0c(double **, double **) override;
   void polar_real() override;
-  void polar_kspace() override;
+  void multipole_grid(double *) override;
+  void polar_grid() override;
+  void polar_grid_virial(double *) override;
 
  private:
   int gpu_mode;
@@ -64,6 +66,19 @@ class PairAmoebaGPU : public PairAmoeba {
   bool gpu_fphi_uind_ready;
   bool gpu_umutual2b_ready;
   bool gpu_polar_real_ready;
+
+  // reciprocal space solvers of the GPU library for a single MPI rank
+
+  bool pme_ready;    // true if the B-splines of the electrostatic grids are only on the GPU
+  std::vector<double> pme_frac;    // position of the atoms between grid points
+  std::vector<int> pme_igrid;      // grid points of the atoms
+  std::vector<double> pme_vfac;    // virial pre-factors
+  int pme_vfac_version;
+
+  void pme_atoms();
+  void pme_virial_factors();
+  void pme_virial(const double *, double *) const;
+  void host_splines();
 
   // induced dipole solver on the GPU for a single MPI rank
 

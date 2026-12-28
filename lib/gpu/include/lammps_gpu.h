@@ -113,6 +113,13 @@ extern bool amoeba_gpu_compute_induce(const int *ngrid, const double *qfac, cons
                                       const double scale, const int *owner, const double *pol,
                                       double **udir, double **udirp, double **uind, double **uinp,
                                       int &iter, double &eps, double &epsold);
+extern bool amoeba_gpu_pme_mpole(const int *ngrid, const int order, const double *qfac,
+                                 const double *vfac, const int version, const double recip[3][3],
+                                 const double *frac, const int *igrid, double **fmp, double *ev,
+                                 double **fphi, double **fmp2);
+extern bool amoeba_gpu_pme_uind(const int *ngrid, const int order, const double *qfac,
+                                const int version, const double recip[3][3], const double a[3][3],
+                                double **fphid, double **fphip, double **fphidp);
 extern void amoeba_gpu_update_fieldp(void **fieldp_ptr);
 extern void amoeba_gpu_precompute_kspace(const int inum_full, const int bsorder,
                                          double ***host_thetai1, double ***host_thetai2,
@@ -123,10 +130,6 @@ extern void amoeba_gpu_fphi_uind(double ****host_grid_brick, void **host_fdip_ph
                                  void **host_fdip_phi2, void **host_fdip_sum_phi);
 extern void amoeba_gpu_fphi_uind(float ****host_grid_brick, void **host_fdip_phi1,
                                  void **host_fdip_phi2, void **host_fdip_sum_phi);
-extern void amoeba_gpu_fphi_mpole(double ***host_grid_brick, void **host_fdip_sum_phi,
-                                  const double felec);
-extern void amoeba_gpu_fphi_mpole(float ***host_grid_brick, void **host_fdip_sum_phi,
-                                  const double felec);
 extern void amoeba_gpu_compute_polar_real(int *host_amtype, int *host_amgroup, double **host_rpole,
                                           double **host_uind, double **host_uinp, const bool eflag,
                                           const bool vflag, const bool eatom, const bool vatom,

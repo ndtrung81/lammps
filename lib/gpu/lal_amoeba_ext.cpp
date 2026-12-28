@@ -210,6 +210,39 @@ bool amoeba_gpu_compute_induce(const int *ngrid, const double *qfac, const int q
   return AMOEBAMF.compute_induce(p,owner,pol,0,udir,udirp,uind,uinp,iter,eps,epsold);
 }
 
+// reciprocal space solvers for the entire grid
+
+static Amoeba<PRECISION,ACC_PRECISION>::PMEGrid
+pme_grid(const int *ngrid, const int order, const double *qfac, const double *vfac,
+         const int version, const double recip[3][3]) {
+  Amoeba<PRECISION,ACC_PRECISION>::PMEGrid g;
+  g.nx=ngrid[0];
+  g.ny=ngrid[1];
+  g.nz=ngrid[2];
+  g.order=order;
+  g.qfac=qfac;
+  g.vfac=vfac;
+  g.version=version;
+  for (int i=0; i<3; i++)
+    for (int j=0; j<3; j++) g.recip[i][j]=recip[i][j];
+  return g;
+}
+
+bool amoeba_gpu_pme_mpole(const int *ngrid, const int order, const double *qfac,
+                          const double *vfac, const int version, const double recip[3][3],
+                          const double *frac, const int *igrid, double **fmp, double *ev,
+                          double **fphi, double **fmp2) {
+  return AMOEBAMF.compute_pme_mpole(pme_grid(ngrid,order,qfac,vfac,version,recip),
+                                    frac,igrid,fmp,ev,fphi,fmp2);
+}
+
+bool amoeba_gpu_pme_uind(const int *ngrid, const int order, const double *qfac,
+                         const int version, const double recip[3][3], const double a[3][3],
+                         double **fphid, double **fphip, double **fphidp) {
+  return AMOEBAMF.compute_pme_uind(pme_grid(ngrid,order,qfac,nullptr,version,recip),
+                                   a,fphid,fphip,fphidp);
+}
+
 void amoeba_gpu_update_fieldp(void **fieldp_ptr) {
   AMOEBAMF.update_fieldp(fieldp_ptr);
 }
@@ -244,14 +277,6 @@ void amoeba_gpu_fphi_uind(float ****host_grid_brick, void **host_fdip_phi1,
                           void **host_fdip_phi2, void **host_fdip_sum_phi) {
    AMOEBAMF.compute_fphi_uind(host_grid_brick, host_fdip_phi1,
                               host_fdip_phi2, host_fdip_sum_phi);
-}
-
-void amoeba_gpu_fphi_mpole(double ***host_grid_brick, void **host_fphi, const double felec) {
-   AMOEBAMF.compute_fphi_mpole(host_grid_brick, host_fphi, felec);
-}
-
-void amoeba_gpu_fphi_mpole(float ***host_grid_brick, void **host_fphi, const double felec) {
-   AMOEBAMF.compute_fphi_mpole(host_grid_brick, host_fphi, felec);
 }
 
 void amoeba_setup_fft(const int numel, const int element_type) {
