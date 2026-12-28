@@ -105,6 +105,14 @@ extern void amoeba_gpu_compute_umutual2b(int *host_amtype, int *host_amgroup, do
 extern bool amoeba_gpu_compute_umutual1(const int nx, const int ny, const int nz,
                                         const double *qfac, const int qfac_version,
                                         const double a[3][3], const double self);
+extern bool amoeba_gpu_compute_induce(const int *ngrid, const double *qfac, const int qfac_version,
+                                      const double a[3][3], const double self, const double aewald,
+                                      const double off2_polar, const double off2_precond,
+                                      const bool precond, const bool guess, const double udiag,
+                                      const double peek, const int maxiter, const double tolerance,
+                                      const double scale, const int *owner, const double *pol,
+                                      double **udir, double **udirp, double **uind, double **uinp,
+                                      int &iter, double &eps, double &epsold);
 extern void amoeba_gpu_update_fieldp(void **fieldp_ptr);
 extern void amoeba_gpu_precompute_kspace(const int inum_full, const int bsorder,
                                          double ***host_thetai1, double ***host_thetai2,

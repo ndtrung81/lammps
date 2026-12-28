@@ -75,6 +75,11 @@ int AmoebaT::init(const int ntypes, const int max_amtype, const int max_amclass,
 
   // specific to AMOEBA
   k_hal.set_function(*(this->pair_program),"k_amoeba_hal");
+  #ifdef LAL_AMOEBA_SOLVER
+  this->k_precond.set_function(*(this->pair_program),"k_amoeba_precond");
+  this->k_pair_factors.set_function(*(this->pair_program),"k_amoeba_pair_factors");
+  this->k_dipole_field.set_function(*(this->pair_program),"k_amoeba_dipole_field");
+  #endif
 
   // If atom type constants fit in shared memory use fast kernel
   int lj_types=ntypes;
@@ -374,6 +379,43 @@ int AmoebaT::umutual2b(const int /*eflag*/, const int /*vflag*/) {
 
   this->time_pair.stop();
   return GX;
+}
+
+// ---------------------------------------------------------------------------
+// Factors of the dipole tensors, they do not change during the iterations
+// ---------------------------------------------------------------------------
+template <class numtyp, class acctyp>
+bool AmoebaT::solver_pairs(const typename BaseAmoeba<numtyp,acctyp>::SolverParams &p) {
+  int ainum=this->ans->inum();
+  int _nall=this->atom->nall();
+  int nbor_pitch=this->nbor->nbor_pitch();
+  const int BX=this->block_size();
+  const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/(BX/this->_threads_per_atom)));
+
+  if (!this->short_nbor_polar_avail) {
+    this->k_short_nbor.set_size(GX,BX);
+    this->k_short_nbor.run(&this->atom->x, &this->nbor->dev_nbor,
+                           &this->_nbor_data->begin(),
+                           &this->dev_short_nbor, &this->_off2_polar, &ainum,
+                           &nbor_pitch, &this->_threads_per_atom);
+    this->short_nbor_polar_avail = true;
+  }
+
+  this->k_pair_factors.set_size(GX,BX);
+  for (int precond=0; precond<(p.precond ? 2 : 1); precond++) {
+    UCL_D_Vec<int> &list=precond ? this->dev_precond_nbor : this->dev_short_nbor;
+    UCL_D_Vec<numtyp> &factors=precond ? this->_pair_precond : this->_pair_field;
+    if (2*list.cols()>factors.cols()) {
+      factors.clear();
+      if (factors.alloc(2*list.cols(),*(this->ucl_device),UCL_READ_WRITE)!=UCL_SUCCESS)
+        return this->pme_fail("not enough memory for the induced dipole solver on the GPU");
+    }
+    this->k_pair_factors.run(&this->atom->x, &this->atom->extra, &coeff_amtype,
+                             &this->nbor->dev_nbor, &this->_nbor_data->begin(), &list,
+                             &factors, &ainum, &_nall, &nbor_pitch, &this->_threads_per_atom,
+                             &this->_aewald, &_polar_uscale, &precond);
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------

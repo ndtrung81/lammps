@@ -178,6 +178,38 @@ bool amoeba_gpu_compute_umutual1(const int nx, const int ny, const int nz, const
   return AMOEBAMF.compute_umutual1(nx, ny, nz, qfac, qfac_version, a, self);
 }
 
+bool amoeba_gpu_compute_induce(const int *ngrid, const double *qfac, const int qfac_version,
+                               const double a[3][3], const double self, const double aewald,
+                               const double off2_polar, const double off2_precond,
+                               const bool precond, const bool guess, const double udiag,
+                               const double peek, const int maxiter, const double tolerance,
+                               const double scale, const int *owner, const double *pol,
+                               double **udir, double **udirp, double **uind, double **uinp,
+                               int &iter, double &eps, double &epsold) {
+  Amoeba<PRECISION,ACC_PRECISION>::SolverParams p;
+  p.nx=ngrid[0];
+  p.ny=ngrid[1];
+  p.nz=ngrid[2];
+  p.qfac=qfac;
+  p.qfac_version=qfac_version;
+  for (int i=0; i<3; i++)
+    for (int j=0; j<3; j++) p.a[i][j]=a[i][j];
+  p.self=self;
+  p.aewald=aewald;
+  p.off2_polar=off2_polar;
+  p.off2_precond=off2_precond;
+  p.precond=precond;
+  p.guess=guess;
+  p.udiag=udiag;
+  p.peek=peek;
+  p.maxiter=maxiter;
+  p.tolerance=tolerance;
+  p.scale=scale;
+  p.nset=2;
+  p.felec=1.0;
+  return AMOEBAMF.compute_induce(p,owner,pol,0,udir,udirp,uind,uinp,iter,eps,epsold);
+}
+
 void amoeba_gpu_update_fieldp(void **fieldp_ptr) {
   AMOEBAMF.update_fieldp(fieldp_ptr);
 }

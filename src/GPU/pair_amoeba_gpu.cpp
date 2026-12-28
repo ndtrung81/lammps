@@ -67,6 +67,8 @@ PairAmoebaGPU::PairAmoebaGPU(LAMMPS *lmp) : PairAmoeba(lmp), gpu_mode(GPU_FORCE)
   fieldp_pinned = nullptr;
   tq_pinned = nullptr;
   precompute_done = false;
+  solver_owner_current = false;
+  solver_owner_valid = false;
 
   gpu_hal_ready = true;
   gpu_repulsion_ready = false;         // always false for AMOEBA
@@ -96,6 +98,7 @@ void PairAmoebaGPU::compute(int eflag, int vflag)
 {
   if (atom->molecular != Atom::ATOMIC && neighbor->ago == 0)
     neighbor->build_topology();
+  if (neighbor->ago == 0) solver_owner_current = false;
   precompute_done = false;
   PairAmoeba::compute(eflag, vflag);
 }
@@ -501,66 +504,13 @@ void PairAmoebaGPU::induce()
     }
     */
 
-    // get the electrostatic field due to induced dipoles
+    // the GPU library can do the entire solver for a single MPI rank
 
-    cfstyle = INDUCE;
-    comm->forward_comm(this);
+    done = induce_gpu(iter,eps,epsold);
 
-    ufield0c(field,fieldp);
+    if (!done) {
 
-    if (!gpu_umutual2b_ready) {
-      crstyle = FIELD;
-      comm->reverse_comm(this);
-    }
-
-    // set initial conjugate gradient residual and conjugate vector
-
-    for (i = 0; i < nlocal; i++) {
-      itype = amtype[i];
-
-      poli[i] = MAX(polmin,polarity[itype]);
-      for (j = 0; j < 3; j++) {
-        if (pcgguess) {
-          rsd[i][j] = (udir[i][j]-uind[i][j])/poli[i] + field[i][j];
-          rsdp[i][j] = (udirp[i][j]-uinp[i][j])/poli[i] + fieldp[i][j];
-        } else {
-          rsd[i][j] = udir[i][j] / poli[i];
-          rsdp[i][j] = udirp[i][j] / poli[i];
-        }
-        zrsd[i][j] = rsd[i][j];
-        zrsdp[i][j] = rsdp[i][j];
-      }
-    }
-
-    if (pcgprec) {
-      cfstyle = RSD;
-      comm->forward_comm(this);
-      uscale0b(BUILD,rsd,rsdp,zrsd,zrsdp);
-      uscale0b(APPLY,rsd,rsdp,zrsd,zrsdp);
-      crstyle = ZRSD;
-      comm->reverse_comm(this);
-   }
-
-    for (i = 0; i < nlocal; i++) {
-      for (j = 0; j < 3; j++) {
-        conj[i][j] = zrsd[i][j];
-        conjp[i][j] = zrsdp[i][j];
-      }
-    }
-
-    // conjugate gradient iteration of the mutual induced dipoles
-
-    while (!done) {
-      iter++;
-
-      for (i = 0; i < nlocal; i++) {
-        for (j = 0; j < 3; j++) {
-          vec[i][j] = uind[i][j];
-          vecp[i][j] = uinp[i][j];
-          uind[i][j] = conj[i][j];
-          uinp[i][j] = conjp[i][j];
-        }
-      }
+      // get the electrostatic field due to induced dipoles
 
       cfstyle = INDUCE;
       comm->forward_comm(this);
@@ -572,48 +522,20 @@ void PairAmoebaGPU::induce()
         comm->reverse_comm(this);
       }
 
-      for (i = 0; i < nlocal; i++) {
-        for (j = 0; j < 3; j++) {
-          uind[i][j] = vec[i][j];
-          uinp[i][j] = vecp[i][j];
-          vec[i][j] = conj[i][j]/poli[i] - field[i][j];
-          vecp[i][j] = conjp[i][j]/poli[i] - fieldp[i][j];
-        }
-      }
-
-      a = 0.0;
-      ap = 0.0;
-      sum = 0.0;
-      sump = 0.0;
+      // set initial conjugate gradient residual and conjugate vector
 
       for (i = 0; i < nlocal; i++) {
+        itype = amtype[i];
+
+        poli[i] = MAX(polmin,polarity[itype]);
         for (j = 0; j < 3; j++) {
-          a += conj[i][j]*vec[i][j];
-          ap += conjp[i][j]*vecp[i][j];
-          sum += rsd[i][j]*zrsd[i][j];
-          sump += rsdp[i][j]*zrsdp[i][j];
-        }
-      }
-
-      reduce[0] = a;
-      reduce[1] = ap;
-      reduce[2] = sum;
-      reduce[3] = sump;
-      MPI_Allreduce(reduce,allreduce,4,MPI_DOUBLE,MPI_SUM,world);
-      a = allreduce[0];
-      ap = allreduce[1];
-      sum = allreduce[2];
-      sump = allreduce[3];
-
-      if (a != 0.0) a = sum / a;
-      if (ap != 0.0) ap = sump / ap;
-
-      for (i = 0; i < nlocal; i++) {
-        for (j = 0; j < 3; j++) {
-          uind[i][j] = uind[i][j] + a*conj[i][j];
-          uinp[i][j] = uinp[i][j] + ap*conjp[i][j];
-          rsd[i][j] = rsd[i][j] - a*vec[i][j];
-          rsdp[i][j] = rsdp[i][j] - ap*vecp[i][j];
+          if (pcgguess) {
+            rsd[i][j] = (udir[i][j]-uind[i][j])/poli[i] + field[i][j];
+            rsdp[i][j] = (udirp[i][j]-uinp[i][j])/poli[i] + fieldp[i][j];
+          } else {
+            rsd[i][j] = udir[i][j] / poli[i];
+            rsdp[i][j] = udirp[i][j] / poli[i];
+          }
           zrsd[i][j] = rsd[i][j];
           zrsdp[i][j] = rsdp[i][j];
         }
@@ -622,70 +544,158 @@ void PairAmoebaGPU::induce()
       if (pcgprec) {
         cfstyle = RSD;
         comm->forward_comm(this);
+        uscale0b(BUILD,rsd,rsdp,zrsd,zrsdp);
         uscale0b(APPLY,rsd,rsdp,zrsd,zrsdp);
         crstyle = ZRSD;
         comm->reverse_comm(this);
-      }
-
-      b = 0.0;
-      bp = 0.0;
+     }
 
       for (i = 0; i < nlocal; i++) {
         for (j = 0; j < 3; j++) {
-          b += rsd[i][j]*zrsd[i][j];
-          bp += rsdp[i][j]*zrsdp[i][j];
+          conj[i][j] = zrsd[i][j];
+          conjp[i][j] = zrsdp[i][j];
         }
       }
 
-      reduce[0] = b;
-      reduce[1] = bp;
-      MPI_Allreduce(reduce,allreduce,4,MPI_DOUBLE,MPI_SUM,world);
-      b = allreduce[0];
-      bp = allreduce[1];
+      // conjugate gradient iteration of the mutual induced dipoles
 
-      if (sum != 0.0) b /= sum;
-      if (sump != 0.0) bp /= sump;
+      while (!done) {
+        iter++;
 
-      epsd = 0.0;
-      epsp = 0.0;
-
-      for (i = 0; i < nlocal; i++) {
-        for (j = 0; j < 3; j++) {
-          conj[i][j] = zrsd[i][j] + b*conj[i][j];
-          conjp[i][j] = zrsdp[i][j] + bp*conjp[i][j];
-          epsd += rsd[i][j]*rsd[i][j];
-          epsp += rsdp[i][j]*rsdp[i][j];
-        }
-      }
-
-      reduce[0] = epsd;
-      reduce[1] = epsp;
-      MPI_Allreduce(reduce,allreduce,4,MPI_DOUBLE,MPI_SUM,world);
-      epsd = allreduce[0];
-      epsp = allreduce[1];
-
-      // check the convergence of the mutual induced dipoles
-
-      epsold = eps;
-      eps = MAX(epsd,epsp);
-      eps = DEBYE * sqrt(eps/atom->natoms);
-
-      if (eps < poleps) done = true;
-      if (eps > epsold) done = true;
-      if (iter >= politer) done = true;
-
-      //  apply a "peek" iteration to the mutual induced dipoles
-
-      if (done) {
         for (i = 0; i < nlocal; i++) {
-          term = pcgpeek * poli[i];
           for (j = 0; j < 3; j++) {
-            uind[i][j] += term*rsd[i][j];
-            uinp[i][j] += term*rsdp[i][j];
+            vec[i][j] = uind[i][j];
+            vecp[i][j] = uinp[i][j];
+            uind[i][j] = conj[i][j];
+            uinp[i][j] = conjp[i][j];
           }
         }
-      }
 
+        cfstyle = INDUCE;
+        comm->forward_comm(this);
+
+        ufield0c(field,fieldp);
+
+        if (!gpu_umutual2b_ready) {
+          crstyle = FIELD;
+          comm->reverse_comm(this);
+        }
+
+        for (i = 0; i < nlocal; i++) {
+          for (j = 0; j < 3; j++) {
+            uind[i][j] = vec[i][j];
+            uinp[i][j] = vecp[i][j];
+            vec[i][j] = conj[i][j]/poli[i] - field[i][j];
+            vecp[i][j] = conjp[i][j]/poli[i] - fieldp[i][j];
+          }
+        }
+
+        a = 0.0;
+        ap = 0.0;
+        sum = 0.0;
+        sump = 0.0;
+
+        for (i = 0; i < nlocal; i++) {
+          for (j = 0; j < 3; j++) {
+            a += conj[i][j]*vec[i][j];
+            ap += conjp[i][j]*vecp[i][j];
+            sum += rsd[i][j]*zrsd[i][j];
+            sump += rsdp[i][j]*zrsdp[i][j];
+          }
+        }
+
+        reduce[0] = a;
+        reduce[1] = ap;
+        reduce[2] = sum;
+        reduce[3] = sump;
+        MPI_Allreduce(reduce,allreduce,4,MPI_DOUBLE,MPI_SUM,world);
+        a = allreduce[0];
+        ap = allreduce[1];
+        sum = allreduce[2];
+        sump = allreduce[3];
+
+        if (a != 0.0) a = sum / a;
+        if (ap != 0.0) ap = sump / ap;
+
+        for (i = 0; i < nlocal; i++) {
+          for (j = 0; j < 3; j++) {
+            uind[i][j] = uind[i][j] + a*conj[i][j];
+            uinp[i][j] = uinp[i][j] + ap*conjp[i][j];
+            rsd[i][j] = rsd[i][j] - a*vec[i][j];
+            rsdp[i][j] = rsdp[i][j] - ap*vecp[i][j];
+            zrsd[i][j] = rsd[i][j];
+            zrsdp[i][j] = rsdp[i][j];
+          }
+        }
+
+        if (pcgprec) {
+          cfstyle = RSD;
+          comm->forward_comm(this);
+          uscale0b(APPLY,rsd,rsdp,zrsd,zrsdp);
+          crstyle = ZRSD;
+          comm->reverse_comm(this);
+        }
+
+        b = 0.0;
+        bp = 0.0;
+
+        for (i = 0; i < nlocal; i++) {
+          for (j = 0; j < 3; j++) {
+            b += rsd[i][j]*zrsd[i][j];
+            bp += rsdp[i][j]*zrsdp[i][j];
+          }
+        }
+
+        reduce[0] = b;
+        reduce[1] = bp;
+        MPI_Allreduce(reduce,allreduce,4,MPI_DOUBLE,MPI_SUM,world);
+        b = allreduce[0];
+        bp = allreduce[1];
+
+        if (sum != 0.0) b /= sum;
+        if (sump != 0.0) bp /= sump;
+
+        epsd = 0.0;
+        epsp = 0.0;
+
+        for (i = 0; i < nlocal; i++) {
+          for (j = 0; j < 3; j++) {
+            conj[i][j] = zrsd[i][j] + b*conj[i][j];
+            conjp[i][j] = zrsdp[i][j] + bp*conjp[i][j];
+            epsd += rsd[i][j]*rsd[i][j];
+            epsp += rsdp[i][j]*rsdp[i][j];
+          }
+        }
+
+        reduce[0] = epsd;
+        reduce[1] = epsp;
+        MPI_Allreduce(reduce,allreduce,4,MPI_DOUBLE,MPI_SUM,world);
+        epsd = allreduce[0];
+        epsp = allreduce[1];
+
+        // check the convergence of the mutual induced dipoles
+
+        epsold = eps;
+        eps = MAX(epsd,epsp);
+        eps = DEBYE * sqrt(eps/atom->natoms);
+
+        if (eps < poleps) done = true;
+        if (eps > epsold) done = true;
+        if (iter >= politer) done = true;
+
+        //  apply a "peek" iteration to the mutual induced dipoles
+
+        if (done) {
+          for (i = 0; i < nlocal; i++) {
+            term = pcgpeek * poli[i];
+            for (j = 0; j < 3; j++) {
+              uind[i][j] += term*rsd[i][j];
+              uinp[i][j] += term*rsdp[i][j];
+            }
+          }
+        }
+
+      }
     }
 
     // terminate the calculation if dipoles failed to converge
@@ -716,6 +726,70 @@ void PairAmoebaGPU::induce()
       }
     }
   }
+}
+
+/* ----------------------------------------------------------------------
+   with a single MPI rank all ghost atoms are periodic images of owned atoms
+   find their index, returns false if this is not possible
+------------------------------------------------------------------------- */
+
+bool PairAmoebaGPU::find_owners()
+{
+  const int nlocal = atom->nlocal;
+  const int nall = nlocal + atom->nghost;
+
+  if (solver_owner_current && ((int) solver_owner.size() == nall)) return solver_owner_valid;
+
+  solver_owner_current = true;
+  solver_owner_valid = false;
+  if ((comm->nprocs > 1) || (atom->map_style == Atom::MAP_NONE)) return false;
+
+  solver_owner_valid = true;
+  solver_owner.resize(nall);
+  for (int i = 0; i < nlocal; i++) solver_owner[i] = i;
+  for (int i = nlocal; i < nall; i++) {
+    solver_owner[i] = atom->map(atom->tag[i]);
+    if ((solver_owner[i] < 0) || (solver_owner[i] >= nlocal)) solver_owner_valid = false;
+  }
+  return solver_owner_valid;
+}
+
+/* ----------------------------------------------------------------------
+   conjugate gradient solver for uind and uinp in the GPU library
+   udir and udirp must be set, uind and uinp are the first guess
+   returns false if it is not available, then uind and uinp are unchanged
+------------------------------------------------------------------------- */
+
+bool PairAmoebaGPU::induce_gpu(int &iter, double &eps, double &epsold)
+{
+  if ((comm->nprocs > 1) || !polar_rspace_flag || !polar_kspace_flag || (aewald < 1.0e-6) ||
+      !gpu_udirect2b_ready || !gpu_umutual2b_ready)
+    return false;
+
+  if (!find_owners()) return false;
+
+  const int nlocal = atom->nlocal;
+  solver_pol.resize(nlocal);
+  for (int i = 0; i < nlocal; i++) solver_pol[i] = polarity[amtype[i]];
+
+  choose(USOLV);
+  const double off2_precond = off2;
+  choose(POLAR_LONG);
+
+  const int ngrid[3] = {nfft1, nfft2, nfft3};
+  double a[3][3];
+  for (int j = 0; j < 3; j++) {
+    a[0][j] = nfft1 * recip[0][j];
+    a[1][j] = nfft2 * recip[1][j];
+    a[2][j] = nfft3 * recip[2][j];
+  }
+  const double self = (4.0/3.0) * aewald*aewald*aewald / MY_PIS;
+  const double scale = DEBYE / sqrt((double) atom->natoms);
+
+  return amoeba_gpu_compute_induce(ngrid, qfac, qfac_version, a, self, aewald, off2,
+                                   off2_precond, pcgprec != 0, pcgguess != 0, udiag, pcgpeek,
+                                   politer, poleps, scale, solver_owner.data(),
+                                   solver_pol.data(), udir, udirp, uind, uinp, iter, eps, epsold);
 }
 
 /* ----------------------------------------------------------------------

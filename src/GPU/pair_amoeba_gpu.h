@@ -22,6 +22,8 @@ PairStyle(amoeba/gpu,PairAmoebaGPU);
 
 #include "pair_amoeba.h"
 
+#include <vector>
+
 namespace LAMMPS_NS {
 
 class PairAmoebaGPU : public PairAmoeba {
@@ -62,6 +64,15 @@ class PairAmoebaGPU : public PairAmoeba {
   bool gpu_fphi_uind_ready;
   bool gpu_umutual2b_ready;
   bool gpu_polar_real_ready;
+
+  // induced dipole solver on the GPU for a single MPI rank
+
+  std::vector<int> solver_owner;     // index of the owned atom for each atom
+  std::vector<double> solver_pol;    // polarizability of the owned atoms
+  bool solver_owner_current;         // false after reneighboring
+  bool solver_owner_valid;           // true if all ghost atoms have an owned atom
+  bool find_owners();
+  bool induce_gpu(int &, double &, double &);
 
   void precompute();
   void udirect2b_cpu();

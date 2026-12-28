@@ -116,6 +116,7 @@ class Amoeba : public BaseAmoeba<numtyp, acctyp> {
   int udirect2b(const int eflag, const int vflag);
   int umutual2b(const int eflag, const int vflag);
   int polar_real(const int eflag, const int vflag);
+  bool solver_pairs(const typename BaseAmoeba<numtyp,acctyp>::SolverParams &p);
 
 };
 

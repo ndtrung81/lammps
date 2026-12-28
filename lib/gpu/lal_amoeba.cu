@@ -1176,6 +1176,270 @@ __kernel void k_amoeba_umutual2b(const __global numtyp4 *restrict x_,
   store_answers_fieldp(_fieldp,ii,inum,tid,t_per_atom,offset,i,fieldp);
 }
 
+#if defined(NV_KERNEL) || defined(USE_HIP)
+
+/* ----------------------------------------------------------------------
+   kernels for the induced dipole solver, there is none for OpenCL yet
+------------------------------------------------------------------------- */
+
+/* ----------------------------------------------------------------------
+   pair_factors = factors a and b of the dipole tensor for all pairs in a short list,
+     the field of dipole u at distance r is b*(r*u)*r - a*u
+   precond = 0: real space term of the mutual field
+             1: preconditioner, without the polarizabilities
+   stored with the same index as the pair in the short list, 2 values per pair
+------------------------------------------------------------------------- */
+
+__kernel void k_amoeba_pair_factors(const __global numtyp4 *restrict x_,
+                                    const __global numtyp4 *restrict extra,
+                                    const __global numtyp4 *restrict coeff,
+                                    const __global int *dev_nbor,
+                                    const __global int *dev_packed,
+                                    const __global int *dev_short_nbor,
+                                    __global numtyp2 *restrict factors,
+                                    const int inum, const int nall,
+                                    const int nbor_pitch, const int t_per_atom,
+                                    const numtyp aewald, const numtyp polar_uscale,
+                                    const int precond)
+{
+  int tid, ii, offset, i;
+  atom_info(t_per_atom,ii,tid,offset);
+
+  const __global numtyp4* polar3 = &extra[2*nall];
+
+  if (ii<inum) {
+    int numj, nbor, nbor_end, n_stride;
+    nbor_info(dev_nbor,dev_packed,nbor_pitch,t_per_atom,ii,offset,i,numj,
+              n_stride,nbor_end,nbor);
+    numj = dev_short_nbor[nbor];
+    nbor += n_stride;
+    nbor_end = nbor+fast_mul(numj,n_stride);
+
+    numtyp4 ix; fetch4(ix,i,pos_tex); //x_[i];
+    const int itype = polar3[i].z;  // amtype[i];
+    const int igroup = polar3[i].w; // amgroup[i];
+    const numtyp pdi = coeff[itype].x;
+    const numtyp pti = coeff[itype].y;
+
+    const numtyp aesq2 = (numtyp)2.0 * aewald*aewald;
+    numtyp aesq2n = (numtyp)0.0;
+    if (aewald > (numtyp)0.0) aesq2n = (numtyp)1.0 / (MY_PIS*aewald);
+
+    for ( ; nbor<nbor_end; nbor+=n_stride) {
+      int j = dev_short_nbor[nbor] & NEIGHMASK15;
+
+      numtyp4 jx; fetch4(jx,j,pos_tex); //x_[j];
+      numtyp xr = jx.x - ix.x;
+      numtyp yr = jx.y - ix.y;
+      numtyp zr = jx.z - ix.z;
+      numtyp r2 = xr*xr + yr*yr + zr*zr;
+      numtyp r = ucl_sqrt(r2);
+      numtyp rinv = ucl_rsqrt(r2);
+      numtyp r2inv = rinv*rinv;
+      numtyp rr3 = rinv * r2inv;
+      numtyp rr5 = (numtyp)3.0 * rr3 * r2inv;
+
+      const int jtype = polar3[j].z;  // amtype[j];
+      const int jgroup = polar3[j].w; // amgroup[j];
+
+      // Thole damping
+
+      numtyp scale3 = (igroup == jgroup) ? polar_uscale : (numtyp)1.0;
+      numtyp scale5 = scale3;
+      numtyp damp = pdi * coeff[jtype].x; // pdamp[jtype]
+      if (damp != (numtyp)0.0) {
+        const numtyp pgamma = MIN(pti,coeff[jtype].y); // thole[jtype]
+        const numtyp rdamp = r/damp;
+        damp = pgamma * rdamp*rdamp*rdamp;
+        if (damp < (numtyp)50.0) {
+          const numtyp expdamp = ucl_exp(-damp);
+          scale3 *= (numtyp)1.0 - expdamp;
+          scale5 *= (numtyp)1.0 - expdamp*((numtyp)1.0+damp);
+        }
+      }
+
+      numtyp2 ab;
+      if (precond) {
+        ab.x = scale3*rr3;
+        ab.y = scale5*rr5;
+      } else {
+
+        // real space Ewald error function terms
+
+        numtyp ralpha = aewald * r;
+        numtyp exp2a = ucl_exp(-ralpha*ralpha);
+        numtyp bn[3];
+        bn[0] = ucl_erfc(ralpha) * rinv;
+        numtyp aefac = aesq2n;
+        for (int m = 1; m <= 2; m++) {
+          numtyp bfac = (numtyp) (m+m-1);
+          aefac = aesq2 * aefac;
+          bn[m] = (bfac*bn[m-1]+aefac*exp2a) * r2inv;
+        }
+        ab.x = bn[1] - ((numtyp)1.0-scale3)*rr3;
+        ab.y = bn[2] - ((numtyp)1.0-scale5)*rr5;
+      }
+      factors[nbor] = ab;
+    }
+  }
+}
+
+/* ----------------------------------------------------------------------
+   dipole_field = same as k_amoeba_umutual2b, with the factors from pair_factors
+------------------------------------------------------------------------- */
+
+__kernel void k_amoeba_dipole_field(const __global numtyp4 *restrict x_,
+                                    const __global numtyp4 *restrict extra,
+                                    const __global int *dev_nbor,
+                                    const __global int *dev_packed,
+                                    const __global int *dev_short_nbor,
+                                    const __global numtyp2 *restrict factors,
+                                    __global acctyp3 *restrict fieldp,
+                                    const int inum, const int nall,
+                                    const int nbor_pitch, const int t_per_atom)
+{
+  int tid, ii, offset, i;
+  atom_info(t_per_atom,ii,tid,offset);
+
+  acctyp3 fd, fp;
+  fd.x=(acctyp)0; fd.y=(acctyp)0; fd.z=(acctyp)0;
+  fp.x=(acctyp)0; fp.y=(acctyp)0; fp.z=(acctyp)0;
+
+  const __global numtyp4* uind = &extra[3*nall];
+  const __global numtyp4* uinp = &extra[4*nall];
+
+  if (ii<inum) {
+    int numj, nbor, nbor_end, n_stride;
+    nbor_info(dev_nbor,dev_packed,nbor_pitch,t_per_atom,ii,offset,i,numj,
+              n_stride,nbor_end,nbor);
+    numj = dev_short_nbor[nbor];
+    nbor += n_stride;
+    nbor_end = nbor+fast_mul(numj,n_stride);
+
+    numtyp4 ix; fetch4(ix,i,pos_tex); //x_[i];
+
+    for ( ; nbor<nbor_end; nbor+=n_stride) {
+      int j = dev_short_nbor[nbor] & NEIGHMASK15;
+      numtyp4 jx; fetch4(jx,j,pos_tex); //x_[j];
+      numtyp xr = jx.x - ix.x;
+      numtyp yr = jx.y - ix.y;
+      numtyp zr = jx.z - ix.z;
+
+      const numtyp2 ab = factors[nbor];
+      const numtyp4 ud = uind[j];
+      const numtyp4 up = uinp[j];
+      const numtyp brd = ab.y * (xr*ud.x + yr*ud.y + zr*ud.z);
+      const numtyp brp = ab.y * (xr*up.x + yr*up.y + zr*up.z);
+      fd.x += brd*xr - ab.x*ud.x;
+      fd.y += brd*yr - ab.x*ud.y;
+      fd.z += brd*zr - ab.x*ud.z;
+      fp.x += brp*xr - ab.x*up.x;
+      fp.y += brp*yr - ab.x*up.y;
+      fp.z += brp*zr - ab.x*up.z;
+    }
+  }
+
+  if (t_per_atom>1) {
+    simd_reduce_add3(t_per_atom, fd.x, fd.y, fd.z);
+    simd_reduce_add3(t_per_atom, fp.x, fp.y, fp.z);
+  }
+  if (offset==0 && ii<inum) {
+    fieldp[ii] = fd;
+    fieldp[ii+inum] = fp;
+  }
+}
+
+/* ----------------------------------------------------------------------
+   precond = apply the preconditioner of the induced dipole solver to rsd
+   adapted from Tinker uscale0b() routine
+   uses all pairs in the neighbor list dev_precond_nbor without a cutoff
+   owner = index of the owned atom for each atom
+   rsd,zrsd = values for uind, followed by those for uinp
+------------------------------------------------------------------------- */
+
+__kernel void k_amoeba_precond(const __global numtyp4 *restrict x_,
+                               const __global int *dev_nbor,
+                               const __global int *dev_packed,
+                               const __global int *dev_precond_nbor,
+                               const __global numtyp2 *restrict factors,
+                               const __global int *restrict owner,
+                               const __global acctyp *restrict poli,
+                               const __global acctyp3 *restrict rsd,
+                               __global acctyp3 *restrict zrsd,
+                               const int inum, const int nbor_pitch,
+                               const int t_per_atom, const numtyp udiag)
+{
+  int tid, ii, offset, i;
+  atom_info(t_per_atom,ii,tid,offset);
+
+  acctyp3 zd, zp;
+  zd.x=(acctyp)0; zd.y=(acctyp)0; zd.z=(acctyp)0;
+  zp.x=(acctyp)0; zp.y=(acctyp)0; zp.z=(acctyp)0;
+
+  if (ii<inum) {
+    int numj, nbor, nbor_end, n_stride;
+    nbor_info(dev_nbor,dev_packed,nbor_pitch,t_per_atom,ii,offset,i,numj,
+              n_stride,nbor_end,nbor);
+    numj = dev_precond_nbor[nbor];
+    nbor += n_stride;
+    nbor_end = nbor+fast_mul(numj,n_stride);
+
+    numtyp4 ix; fetch4(ix,i,pos_tex); //x_[i];
+    const numtyp pi = poli[i];
+
+    for ( ; nbor<nbor_end; nbor+=n_stride) {
+      int j = dev_precond_nbor[nbor] & NEIGHMASK15;
+      numtyp4 jx; fetch4(jx,j,pos_tex); //x_[j];
+      numtyp xr = jx.x - ix.x;
+      numtyp yr = jx.y - ix.y;
+      numtyp zr = jx.z - ix.z;
+
+      const int k = owner[j];
+      const acctyp3 rd = rsd[k];
+      const acctyp3 rp = rsd[k+inum];
+      const numtyp dx = rd.x, dy = rd.y, dz = rd.z;
+      const numtyp px = rp.x, py = rp.y, pz = rp.z;
+
+      const numtyp2 ab = factors[nbor];
+      const numtyp scale = pi * (numtyp)poli[k];
+      const numtyp rr3 = scale * ab.x;
+      const numtyp rr5 = scale * ab.y;
+      const numtyp brd = rr5 * (xr*dx + yr*dy + zr*dz);
+      const numtyp brp = rr5 * (xr*px + yr*py + zr*pz);
+
+      zd.x += brd*xr - rr3*dx;
+      zd.y += brd*yr - rr3*dy;
+      zd.z += brd*zr - rr3*dz;
+      zp.x += brp*xr - rr3*px;
+      zp.y += brp*yr - rr3*py;
+      zp.z += brp*zr - rr3*pz;
+    }
+  }
+
+  if (t_per_atom>1) {
+    simd_reduce_add3(t_per_atom, zd.x, zd.y, zd.z);
+    simd_reduce_add3(t_per_atom, zp.x, zp.y, zp.z);
+  }
+
+  // add the diagonal part
+
+  if (offset==0 && ii<inum) {
+    const acctyp3 rd = rsd[ii];
+    const acctyp3 rp = rsd[ii+inum];
+    const acctyp diag = udiag*poli[ii];
+    zd.x += diag*rd.x;
+    zd.y += diag*rd.y;
+    zd.z += diag*rd.z;
+    zp.x += diag*rp.x;
+    zp.y += diag*rp.y;
+    zp.z += diag*rp.z;
+    zrsd[ii] = zd;
+    zrsd[ii+inum] = zp;
+  }
+}
+
+#endif
+
 /* ----------------------------------------------------------------------
    polar_real = real-space portion of induced dipole polarization
    adapted from Tinker epreal1d() routine
