@@ -71,6 +71,7 @@ PairAmoebaGPU::PairAmoebaGPU(LAMMPS *lmp) : PairAmoeba(lmp), gpu_mode(GPU_FORCE)
   solver_owner_valid = false;
   pme_ready = false;
   pme_vfac_version = -1;
+  mpole_qfac_version = 0;
   torque_gpu = false;
   torque_frame_version = 0;
   rpole_gpu = rpole_host = false;
@@ -1532,6 +1533,45 @@ void PairAmoebaGPU::pme_virial_factors()
 }
 
 /* ----------------------------------------------------------------------
+   convolution and virial pre-factors for the multipoles with their own Ewald coefficient
+   same as in compute_qfac() and pme_virial_factors(), they only change with the box
+------------------------------------------------------------------------- */
+
+void PairAmoebaGPU::mpole_factors()
+{
+  const size_t numel = (size_t) nfft1*nfft2*nfft3;
+  if ((mpole_qfac.size() == numel) && (memcmp(mpole_recip,recip,sizeof(recip)) == 0)) return;
+  mpole_qfac.resize(numel);
+  mpole_vfac.resize(numel);
+
+  const double pterm = (MY_PI/aeewald) * (MY_PI/aeewald);
+  const double volterm = MY_PI * domain->prd[0] * domain->prd[1] * domain->prd[2];
+  int m = 0;
+  for (int k = 0; k < nfft3; k++) {
+    const double r3 = (k >= (nfft3+1)/2) ? k-nfft3 : k;
+    for (int j = 0; j < nfft2; j++) {
+      const double r2 = (j >= (nfft2+1)/2) ? j-nfft2 : j;
+      for (int i = 0; i < nfft1; i++) {
+        const double r1 = (i >= (nfft1+1)/2) ? i-nfft1 : i;
+        const double h1 = recip[0][0]*r1 + recip[0][1]*r2 + recip[0][2]*r3;
+        const double h2 = recip[1][0]*r1 + recip[1][1]*r2 + recip[1][2]*r3;
+        const double h3 = recip[2][0]*r1 + recip[2][1]*r2 + recip[2][2]*r3;
+        const double hsq = h1*h1 + h2*h2 + h3*h3;
+        const double term = pterm * hsq;
+        mpole_qfac[m] = mpole_vfac[m] = 0.0;
+        if ((term < 50.0) && (hsq != 0.0)) {
+          mpole_qfac[m] = exp(-term) / (volterm*hsq*bsmod1[i]*bsmod2[j]*bsmod3[k]);
+          mpole_vfac[m] = mpole_qfac[m] * (2.0/hsq) * (1.0 + term);
+        }
+        m++;
+      }
+    }
+  }
+  memcpy(mpole_recip,recip,sizeof(recip));
+  mpole_qfac_version++;
+}
+
+/* ----------------------------------------------------------------------
    convert the sums over the grid to the virial, see multipole_grid()
 ------------------------------------------------------------------------- */
 
@@ -1563,7 +1603,8 @@ void PairAmoebaGPU::host_splines()
    multipole_kspace = KSpace portion of multipole interactions
    if the torques are collected on the GPU, everything is done there
    the virial and the energy are added in polar_kspace(). The virial of the
-   multipoles on the grid is skipped, since polar_kspace() would subtract it again
+   multipoles on the grid is skipped, since polar_kspace() would subtract it again,
+   unless the Ewald coefficients are different
 ------------------------------------------------------------------------- */
 
 void PairAmoebaGPU::multipole_kspace()
@@ -1576,8 +1617,16 @@ void PairAmoebaGPU::multipole_kspace()
     bsorder = m_kspace->order;
 
     moduli();
-    compute_qfac();
     pme_atoms();
+
+    // qfac is for the polar term, the multipoles may have a different Ewald coefficient
+
+    const bool two = (aeewald != apewald);
+    if (two) mpole_factors();
+    choose(POLAR_LONG);
+    compute_qfac();
+    if (two && vflag_global) pme_virial_factors();
+    choose(MPOLE_LONG);
 
     // conversion matrices for the GPU library
 
@@ -1598,10 +1647,23 @@ void PairAmoebaGPU::multipole_kspace()
       }
     }
 
-    pme_ready = amoeba_gpu_mpole_kspace(ngrid, bsorder, qfac, qfac_version, recip,
+    double evgrid[14];
+    pme_ready = amoeba_gpu_mpole_kspace(ngrid, bsorder, qfac, pme_vfac.data(), qfac_version, recip,
                                         pme_frac.data(), pme_igrid.data(), mat,
-                                        electric / am_dielectric);
-    if (pme_ready) return;
+                                        electric / am_dielectric,
+                                        two ? mpole_qfac.data() : nullptr, mpole_vfac.data(),
+                                        mpole_qfac_version,
+                                        (two && vflag_global) ? evgrid : nullptr);
+    if (pme_ready) {
+      if (two && vflag_global) {
+        double vgrid[6];
+        pme_virial(&evgrid[0],vgrid);
+        for (int m = 0; m < 6; m++) virmpole[m] -= vgrid[m];
+        pme_virial(&evgrid[7],vgrid);
+        for (int m = 0; m < 6; m++) virpolar[m] += vgrid[m];
+      }
+      return;
+    }
     torque_stop();
   }
 
@@ -1754,7 +1816,7 @@ bool PairAmoebaGPU::torque_possible()
   if ((comm->nprocs == 1) && use_ewald && (poltyp == MUTUAL) &&
       mpole_rspace_flag && mpole_kspace_flag && polar_rspace_flag && polar_kspace_flag &&
       gpu_multipole_real_ready && gpu_udirect2b_ready && gpu_umutual2b_ready &&
-      gpu_polar_real_ready && (aeewald == apewald) && (aeewald >= 1.0e-6) &&
+      gpu_polar_real_ready && (aeewald >= 1.0e-6) && (apewald >= 1.0e-6) &&
       (m_kspace->order == p_kspace->order) && (m_kspace->nx == p_kspace->nx) &&
       (m_kspace->ny == p_kspace->ny) && (m_kspace->nz == p_kspace->nz))
     return find_owners();

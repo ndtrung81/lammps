@@ -82,6 +82,7 @@ BaseAmoebaT::~BaseAmoeba() {
   k_pcg_udir.clear();
   k_fmp.clear();
   k_mpole_force.clear();
+  k_mpole_field.clear();
   k_polar_force.clear();
   k_tq_add.clear();
   k_tq_force.clear();
@@ -1339,6 +1340,7 @@ void BaseAmoebaT::compile_kernels(UCL_Device &dev, const void *pair_str,
   k_pcg_peek.set_function(*pme_program, "k_pcg_peek");
   k_fmp.set_function(*pme_program, "k_pme_fmp");
   k_mpole_force.set_function(*pme_program, "k_pme_mpole_force");
+  k_mpole_field.set_function(*pme_program, "k_pme_mpole_field");
   k_polar_force.set_function(*pme_program, "k_pme_polar_force");
   k_tq_add.set_function(*pme_program, "k_tq_add");
   k_tq_force.set_function(*pme_program, "k_tq_force");
@@ -1759,9 +1761,9 @@ void BaseAmoebaT::collected_torques(void **tq_ptr) {
 // Reciprocal space part of the multipole term
 // ---------------------------------------------------------------------------
 template <class numtyp, class acctyp>
-bool BaseAmoebaT::compute_mpole_kspace(const PMEGrid &g,
-                                  const double *frac, const int *igrid, const double *mat,
-                                  const double felec) {
+bool BaseAmoebaT::compute_mpole_kspace(const PMEGrid &g, const double *frac, const int *igrid,
+                                       const double *mat, const double felec,
+                                       const PMEGrid *gmpole, double *evgrid) {
   int ainum=ans->inum();
   if (!_tq_collect || _tq_first || ainum==0) return false;
   if (g.order>PME_MAX_ORDER || g.order<4) return false;
@@ -1798,24 +1800,47 @@ bool BaseAmoebaT::compute_mpole_kspace(const PMEGrid &g,
   k_fmp.set_size(GX,BX);
   k_fmp.run(&atom->extra, &_tq_mat, &_tq_fmp, &ainum, &_nall, &dipole);
 
-  _pme_grid.zero(numel);
-  k_pme_grid_mpole.set_size(GX,BX);
-  k_pme_grid_mpole.run(&_tq_fmp, &_thetai1, &_thetai2, &_thetai3,
-                             &_igrid, &_pme_grid, &_bsorder, &ainum,
-                             &nx, &ny, &nz, &second);
+  // with a different Ewald coefficient for the polar term, solve twice for the same multipoles
+  // change the forces only after both have succeeded
 
-  if (!pme_solve(g,_pme_fft,_pme_qfac,_pme_vfac,false,true))
-    return false;
+  UCL_D_Vec<numtyp> *fphi_force=&_tq_fphi;
+  if (gmpole) {
+    pme_factors(_pme_qfac2,_pme_qfac2_version,gmpole->qfac,numel,gmpole->version);
+    if (evgrid) {
+      pme_factors(_pme_vfac2,_pme_vfac2_version,gmpole->vfac,numel,gmpole->version);
+      pme_factors(_pme_vfac,_pme_vfac_version,g.vfac,numel,g.version);
+    }
+    pme_resize(_pme_fphi,40*_max_thetai_size,UCL_READ_ONLY,UCL_WRITE_ONLY);
+    fphi_force=&_pme_fphi.device;
+  }
 
-  k_pme_fphi_mpole.set_size(GX,BX);
-  k_pme_fphi_mpole.run(&_thetai1, &_thetai2, &_thetai3, &_igrid,
-                             &_pme_grid, &_tq_fphi, &_bsorder, &ainum,
-                             &nx, &ny, &nz);
+  for (int m=(gmpole ? 0 : 1); m<2; m++) {
+    const PMEGrid &gm=m ? g : *gmpole;
+    UCL_Vector<numtyp,numtyp> &qfac=m ? _pme_qfac : _pme_qfac2;
+    UCL_Vector<numtyp,numtyp> &vfac=m ? _pme_vfac : _pme_vfac2;
+    const bool ev=gmpole && evgrid;
+
+    _pme_grid.zero(numel);
+    k_pme_grid_mpole.set_size(GX,BX);
+    k_pme_grid_mpole.run(&_tq_fmp, &_thetai1, &_thetai2, &_thetai3, &_igrid, &_pme_grid,
+                         &_bsorder, &ainum, &nx, &ny, &nz, &second);
+
+    if (!pme_solve(gm,_pme_fft,qfac,vfac,ev,true)) return false;
+    if (ev) pme_sum_ev(gm,&evgrid[7*m]);
+
+    k_pme_fphi_mpole.set_size(GX,BX);
+    k_pme_fphi_mpole.run(&_thetai1, &_thetai2, &_thetai3, &_igrid, &_pme_grid,
+                         m ? &_tq_fphi : fphi_force, &_bsorder, &ainum, &nx, &ny, &nz);
+  }
 
   numtyp qfelec=felec;
   k_mpole_force.set_size(GX,BX);
-  k_mpole_force.run(&atom->extra, &_tq_mat, &_tq_fmp, &_tq_fphi, &ans->force, &_tq,
+  k_mpole_force.run(&atom->extra, &_tq_mat, &_tq_fmp, fphi_force, &ans->force, &_tq,
                     &_tq_ev, &_tq_field, &ainum, &_nall, &qfelec);
+  if (gmpole) {
+    k_mpole_field.set_size(GX,BX);
+    k_mpole_field.run(&_tq_mat, &_tq_fphi, &_tq_field, &ainum, &qfelec);
+  }
   return true;
 }
 

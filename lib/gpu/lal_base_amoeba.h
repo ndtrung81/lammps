@@ -338,9 +338,14 @@ class BaseAmoeba {
   /** Same grid for multipoles and induced dipoles, collect_torques() must be on
     * \param frac,igrid same as in compute_pme_mpole()
     * \param mat 218 values, see lal_amoeba_pme.cu
+    * \param gmpole null, or the grid for the forces and torques, if its Ewald coefficient differs
+    *               from g, which is then only for the field and the polar term. Uses the arrays
+    *               for the factors of compute_pme_coeff(), so do not use both together
+    * \param evgrid null or 14 sums for the virial, 7 from gmpole and 7 from g
     * \return false if not available, then nothing was computed **/
   bool compute_mpole_kspace(const PMEGrid &g, const double *frac, const int *igrid,
-                            const double *mat, const double felec);
+                            const double *mat, const double felec,
+                            const PMEGrid *gmpole=nullptr, double *evgrid=nullptr);
 
   /// Forces from the reciprocal space part of the polar term and from all torques
   /** Must be called after compute_mpole_kspace() and compute_polar_real(),
@@ -462,8 +467,8 @@ class BaseAmoeba {
 
   // ------------------ TORQUES AND GRID FORCES -----------------------
 
-  UCL_Kernel k_fmp, k_mpole_force, k_polar_force, k_tq_add, k_tq_force, k_tq_sum;
-  UCL_Kernel k_rotate_mpole;
+  UCL_Kernel k_fmp, k_mpole_force, k_mpole_field, k_polar_force, k_tq_add;
+  UCL_Kernel k_tq_force, k_tq_sum, k_rotate_mpole;
 
   /// Sum of the torques, 3 values per atom
   UCL_Vector<acctyp,acctyp> _tq;

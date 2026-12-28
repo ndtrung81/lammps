@@ -1040,6 +1040,26 @@ __kernel void k_pme_mpole_force(const __global numtyp4 *restrict extra,
 }
 
 /* ----------------------------------------------------------------------
+   pme_mpole_field = potential gradient of the multipoles for the direct field
+   only needed if fphi differs from the one used in pme_mpole_force
+------------------------------------------------------------------------- */
+
+__kernel void k_pme_mpole_field(const __global numtyp *restrict mat,
+                                const __global numtyp *restrict fphi,
+                                __global numtyp *restrict field,
+                                const int inum, const numtyp felec)
+{
+  int i=GLOBAL_ID_X;
+
+  if (i<inum) {
+    numtyp phi10[10], cphi[10];
+    for (int k=0; k<10; k++) phi10[k] = felec*fphi[20*i+k];
+    pme_matvec(&mat[PME_FTC],phi10,cphi);
+    for (int k=0; k<3; k++) field[3*i+k] = cphi[k+1];
+  }
+}
+
+/* ----------------------------------------------------------------------
    pme_polar_force = forces and torques between multipoles and induced dipoles
    fphi  = potential of the multipoles, 20 values per atom
    fphiu = potentials of the induced dipoles from pme_fphi_uind, 40 values per atom

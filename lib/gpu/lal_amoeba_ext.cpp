@@ -262,10 +262,14 @@ void amoeba_gpu_update_extra(int *host_amtype, int *host_amgroup, double **host_
 }
 
 bool amoeba_gpu_mpole_kspace(const int *ngrid, const int order, const double *qfac,
-                             const int version, const double recip[3][3], const double *frac,
-                             const int *igrid, const double *mat, const double felec) {
-  return AMOEBAMF.compute_mpole_kspace(pme_grid(ngrid,order,qfac,nullptr,version,recip),
-                                       frac,igrid,mat,felec);
+                             const double *vfac, const int version, const double recip[3][3],
+                             const double *frac, const int *igrid, const double *mat,
+                             const double felec, const double *qfac_mpole,
+                             const double *vfac_mpole, const int version_mpole, double *evgrid) {
+  Amoeba<PRECISION,ACC_PRECISION>::PMEGrid gmpole;
+  if (qfac_mpole) gmpole=pme_grid(ngrid,order,qfac_mpole,vfac_mpole,version_mpole,recip);
+  return AMOEBAMF.compute_mpole_kspace(pme_grid(ngrid,order,qfac,vfac,version,recip),
+                                       frac,igrid,mat,felec,qfac_mpole ? &gmpole : nullptr,evgrid);
 }
 
 bool amoeba_gpu_polar_kspace(const int *ngrid, const int order, const double *qfac,

@@ -80,9 +80,14 @@ class PairAmoebaGPU : public PairAmoeba {
   std::vector<int> pme_igrid;      // grid points of the atoms
   std::vector<double> pme_vfac;    // virial pre-factors
   int pme_vfac_version;
+  std::vector<double> mpole_qfac, mpole_vfac;    // both pre-factors for the multipoles,
+                                                 // if their Ewald coefficient is different
+  double mpole_recip[3][3];
+  int mpole_qfac_version;
 
   void pme_atoms();
   void pme_virial_factors();
+  void mpole_factors();
   void pme_virial(const double *, double *) const;
   void host_splines();
 

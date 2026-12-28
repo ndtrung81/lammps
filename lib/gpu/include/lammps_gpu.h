@@ -127,9 +127,11 @@ extern void amoeba_gpu_rotate_multipoles(const int version, const int *frame, co
                                          const int *owner);
 extern void amoeba_gpu_update_extra(int *host_amtype, int *host_amgroup, double **host_rpole);
 extern bool amoeba_gpu_mpole_kspace(const int *ngrid, const int order, const double *qfac,
-                                    const int version, const double recip[3][3],
-                                    const double *frac, const int *igrid, const double *mat,
-                                    const double felec);
+                                    const double *vfac, const int version,
+                                    const double recip[3][3], const double *frac, const int *igrid,
+                                    const double *mat, const double felec,
+                                    const double *qfac_mpole, const double *vfac_mpole,
+                                    const int version_mpole, double *evgrid);
 extern bool amoeba_gpu_polar_kspace(const int *ngrid, const int order, const double *qfac,
                                     const double *vfac, const int version,
                                     const double recip[3][3], const double felec,
