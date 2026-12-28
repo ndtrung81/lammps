@@ -73,7 +73,9 @@ PairAmoebaGPU::PairAmoebaGPU(LAMMPS *lmp) : PairAmoeba(lmp), gpu_mode(GPU_FORCE)
   pme_vfac_version = -1;
   torque_gpu = false;
   torque_frame_version = 0;
-  rpole_gpu = false;
+  rpole_gpu = rpole_host = false;
+  mpole_self_energy = mpole_self_aewald = 0.0;
+  mpole_self_version = -1;
 
   gpu_hal_ready = true;
   gpu_repulsion_ready = false;         // always false for AMOEBA
@@ -198,7 +200,7 @@ void PairAmoebaGPU::precompute()
   }
 
   amoeba_gpu_precompute(neighbor->ago, inum, nall, atom->x,
-                        atom->type, amtype, amgroup, rpole,
+                        atom->type, amtype, amgroup, rpole_gpu ? nullptr : rpole,
                         nullptr, nullptr, nullptr,
                         sublo, subhi, atom->tag,
                         atom->nspecial, atom->special,
@@ -1769,7 +1771,7 @@ void PairAmoebaGPU::torque_start()
   if (torque_gpu)
     amoeba_gpu_rotate_multipoles(torque_frame_version, torque_frame.data(), local_mpole.data(),
                                  solver_owner.data());
-  else rpole_gpu = false;
+  else host_multipoles_to_gpu();
 }
 
 /* ----------------------------------------------------------------------
@@ -1781,18 +1783,93 @@ void PairAmoebaGPU::torque_stop()
   amoeba_gpu_collected_torques(&tq_pinned);
   torque_to_force(tq_pinned, virmpole);
   torque_gpu = false;
-  rpole_gpu = false;
-  amoeba_gpu_update_extra(amtype, amgroup, rpole);
+  host_multipoles_to_gpu();
 }
 
 /* ----------------------------------------------------------------------
-   the multipoles are also rotated on the GPU, if the torques are collected there
+   rotate the multipoles in multipole_real() on the GPU, if the torques are collected there
+   rpole is then only needed for the output of settings in the first step
 ------------------------------------------------------------------------- */
 
 void PairAmoebaGPU::rotate_multipoles()
 {
-  PairAmoeba::rotate_multipoles();
+  rpole_host = false;
   rpole_gpu = torque_possible();
+  if (!rpole_gpu || first_flag_compute) {
+    host_multipoles();
+    return;
+  }
+
+  // the host also sends the reduced positions to the ghost atoms together with rpole
+
+  double **x = atom->x;
+  const int nlocal = atom->nlocal;
+  const int nall = nlocal + atom->nghost;
+  for (int i = nlocal; i < nall; i++) {
+    const int j = solver_owner[i];
+    for (int m = 0; m < 3; m++) xred[i][m] = xred[j][m] + (x[i][m] - x[j][m]);
+  }
+}
+
+/* ----------------------------------------------------------------------
+   set rpole for owned and ghost atoms, if not done yet in this step
+------------------------------------------------------------------------- */
+
+void PairAmoebaGPU::host_multipoles()
+{
+  if (!rpole_host) PairAmoeba::rotate_multipoles();
+  rpole_host = true;
+}
+
+/* ----------------------------------------------------------------------
+   the GPU library cannot rotate the multipoles or cannot continue with them
+------------------------------------------------------------------------- */
+
+void PairAmoebaGPU::host_multipoles_to_gpu()
+{
+  if (!rpole_gpu) return;
+  host_multipoles();
+  amoeba_gpu_update_extra(amtype, amgroup, rpole);
+  rpole_gpu = false;
+}
+
+/* ----------------------------------------------------------------------
+   induce_gpu() has left the dipoles of ghost atoms on the GPU
+------------------------------------------------------------------------- */
+
+void PairAmoebaGPU::comm_induced()
+{
+  if (!rpole_gpu) PairAmoeba::comm_induced();
+}
+
+/* ----------------------------------------------------------------------
+   Ewald self-energy of the multipoles
+   does not depend on their orientation, so use the multipoles in the local frame
+------------------------------------------------------------------------- */
+
+void PairAmoebaGPU::multipole_self()
+{
+  if (!rpole_gpu) {
+    PairAmoeba::multipole_self();
+    return;
+  }
+
+  if ((mpole_self_version != torque_frame_version) || (mpole_self_aewald != aewald)) {
+    const double term = 2.0 * aewald * aewald;
+    const double fterm = -electric / am_dielectric * aewald / MY_PIS;
+    const int nlocal = atom->nlocal;
+    mpole_self_energy = 0.0;
+    for (int i = 0; i < nlocal; i++) {
+      const double *p = &local_mpole[16*i];
+      const double dii = p[1]*p[1] + p[2]*p[2] + p[3]*p[3];
+      double qii = 0.0;
+      for (int j = 4; j < 13; j++) qii += p[j]*p[j];
+      mpole_self_energy += fterm * (p[0]*p[0] + term*(dii/3.0 + 2.0*term*qii/5.0));
+    }
+    mpole_self_version = torque_frame_version;
+    mpole_self_aewald = aewald;
+  }
+  empole += mpole_self_energy;
 }
 
 /* ----------------------------------------------------------------------

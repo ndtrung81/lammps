@@ -47,6 +47,8 @@ class PairAmoebaGPU : public PairAmoeba {
   void ufield0c(double **, double **) override;
   void polar_real() override;
   void rotate_multipoles() override;
+  void comm_induced() override;
+  void multipole_self() override;
   void multipole_kspace() override;
   void multipole_grid(double *) override;
   void polar_kspace() override;
@@ -96,15 +98,25 @@ class PairAmoebaGPU : public PairAmoeba {
   // torques of all terms are collected on the GPU and converted to forces there
 
   bool torque_gpu;                    // true if this is done in the current step
-  bool rpole_gpu;                     // true if the multipoles are rotated on the GPU, too
   std::vector<int> torque_frame;      // atoms that define the local frame of each atom
-  std::vector<double> local_mpole;    // multipoles in the local frame, amtype, amgroup
-  int torque_frame_version;           // increased when one of both has changed
+  int torque_frame_version;           // increased when torque_frame has changed
 
-  bool torque_possible();
   void torque_start();
   void torque_stop();
   void torque_to_force(void *, double *);
+
+  // the multipoles are rotated to the global frame on the GPU, together with torque_gpu
+
+  bool rpole_gpu;                     // true if this is done in the current step
+  bool rpole_host;                    // true if rpole is set in the current step
+  std::vector<double> local_mpole;    // multipoles in the local frame, amtype, amgroup
+  double mpole_self_energy;           // does not depend on the orientation of the multipoles
+  double mpole_self_aewald;           // Ewald coefficient for mpole_self_energy
+  int mpole_self_version;             // torque_frame_version for mpole_self_energy
+
+  bool torque_possible();
+  void host_multipoles();
+  void host_multipoles_to_gpu();
 
   void precompute();
   void udirect2b_cpu();
