@@ -36,6 +36,7 @@ class PairAmoebaGPU : public PairAmoeba {
 
   void induce() override;
 
+  void hal() override;
   void multipole_real() override;
   void udirect2b(double **, double **) override;
   void umutual1(double **, double **) override;
@@ -50,6 +51,7 @@ class PairAmoebaGPU : public PairAmoeba {
   void *tq_pinned;
   void *fieldp_pinned;
   bool acc_float;
+  bool precompute_done;    // true if the data of this time step is on the GPU
 
   bool gpu_hal_ready;
   bool gpu_repulsion_ready;
@@ -61,8 +63,10 @@ class PairAmoebaGPU : public PairAmoeba {
   bool gpu_umutual2b_ready;
   bool gpu_polar_real_ready;
 
+  void precompute();
   void udirect2b_cpu();
 
+  template <class numtyp> void hal_force(const numtyp *);
   template <class numtyp> void compute_force_from_torque(const numtyp *, double **, double *);
 };
 

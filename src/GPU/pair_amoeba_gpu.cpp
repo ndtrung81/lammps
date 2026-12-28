@@ -66,8 +66,9 @@ PairAmoebaGPU::PairAmoebaGPU(LAMMPS *lmp) : PairAmoeba(lmp), gpu_mode(GPU_FORCE)
   suffix_flag |= Suffix::GPU;
   fieldp_pinned = nullptr;
   tq_pinned = nullptr;
+  precompute_done = false;
 
-  gpu_hal_ready = false;               // true for AMOEBA when ready
+  gpu_hal_ready = true;
   gpu_repulsion_ready = false;         // always false for AMOEBA
   gpu_dispersion_real_ready = false;   // always false for AMOEBA
   gpu_multipole_real_ready = true;     // need to be true for precompute()
@@ -95,6 +96,7 @@ void PairAmoebaGPU::compute(int eflag, int vflag)
 {
   if (atom->molecular != Atom::ATOMIC && neighbor->ago == 0)
     neighbor->build_topology();
+  precompute_done = false;
   PairAmoeba::compute(eflag, vflag);
 }
 
@@ -137,7 +139,8 @@ void PairAmoebaGPU::init_style()
                                 pdamp, thole, dirdamp, amtype2class, special_hal,
                                 special_repel, special_disp, special_mpole,
                                 special_polar_wscale, special_polar_piscale,
-                                special_polar_pscale, csix, adisp, atom->nlocal,
+                                special_polar_pscale, csix, adisp, n_amclass, radmin,
+                                epsilon, radmin4, epsilon4, atom->nlocal,
                                 atom->nlocal+atom->nghost, mnf, maxspecial,
                                 maxspecial15, cell_size, gpu_mode, screen,
                                 polar_dscale, polar_uscale);
@@ -160,6 +163,113 @@ void PairAmoebaGPU::init_style()
 }
 
 /* ----------------------------------------------------------------------
+   copy atom data to the GPU and build the neighbor lists there, if needed
+   must be called by the first term of a time step that is computed on the GPU
+------------------------------------------------------------------------- */
+
+void PairAmoebaGPU::precompute()
+{
+  if (precompute_done) return;
+  precompute_done = true;
+
+  int eflag=1, vflag=1;
+  int inum = atom->nlocal;
+  int nall = atom->nlocal + atom->nghost;
+  bool success = true;
+  int *ilist, *numneigh;
+
+  double sublo[3],subhi[3];
+  if (domain->triclinic == 0) {
+    for (int d = 0; d < 3; d++) {
+      sublo[d] = domain->sublo[d];
+      subhi[d] = domain->subhi[d];
+    }
+  } else {
+    domain->bbox(domain->sublo_lamda,domain->subhi_lamda,sublo,subhi);
+  }
+
+  amoeba_gpu_precompute(neighbor->ago, inum, nall, atom->x,
+                        atom->type, amtype, amgroup, rpole,
+                        nullptr, nullptr, nullptr,
+                        sublo, subhi, atom->tag,
+                        atom->nspecial, atom->special,
+                        atom->nspecial15, atom->special15,
+                        eflag, vflag, eflag_atom, vflag_atom,
+                        &ilist, &numneigh, success, atom->q, domain->boxlo, domain->prd);
+  if (!success)
+    error->one(FLERR,"Insufficient memory on accelerator");
+}
+
+/* ----------------------------------------------------------------------
+   hal = buffered 14-7 Vdwl interactions
+   adapted from Tinker ehal1c() routine
+------------------------------------------------------------------------- */
+
+void PairAmoebaGPU::hal()
+{
+  if (!gpu_hal_ready) {
+    PairAmoeba::hal();
+    return;
+  }
+
+  precompute();
+
+  // set cutoffs
+
+  choose(VDWL);
+
+  double ev[7];
+  void *fred_pinned;
+  amoeba_gpu_compute_hal(atom->nlocal+atom->nghost, xred, amtype, amtype2class,
+                         eflag_either, vflag_global, dhal, ghal, off2, cut2,
+                         ev, &fred_pinned);
+
+  ehal += ev[0];
+  for (int m = 0; m < 6; m++) virhal[m] += ev[m+1];
+
+  if (acc_float) hal_force<float>((float *) fred_pinned);
+  else hal_force<double>((double *) fred_pinned);
+}
+
+/* ----------------------------------------------------------------------
+   divide the forces on the reduced positions between
+   the hydrogens and their heavy atoms
+------------------------------------------------------------------------- */
+
+template <class numtyp>
+void PairAmoebaGPU::hal_force(const numtyp *fred)
+{
+  double **f = atom->f;
+  int nlocal = atom->nlocal;
+
+  for (int i = 0; i < nlocal; i++) {
+    int iv = red2local[i];
+    if (iv < 0)
+      error->one(FLERR,"AMOEBA hal cannot find H bond partner - "
+                 "ghost comm is too short");
+
+    const double fx = fred[3*i];
+    const double fy = fred[3*i+1];
+    const double fz = fred[3*i+2];
+
+    if (i == iv) {
+      f[i][0] += fx;
+      f[i][1] += fy;
+      f[i][2] += fz;
+    } else {
+      const double redi = kred[amtype2class[amtype[i]]];
+      const double rediv = 1.0 - redi;
+      f[i][0] += fx*redi;
+      f[i][1] += fy*redi;
+      f[i][2] += fz*redi;
+      f[iv][0] += fx*rediv;
+      f[iv][1] += fy*rediv;
+      f[iv][2] += fz*rediv;
+    }
+  }
+}
+
+/* ----------------------------------------------------------------------
    multipole_real = real-space portion of mulipole interactions
    adapted from Tinker emreal1d() routine
 ------------------------------------------------------------------------- */
@@ -174,34 +284,15 @@ void PairAmoebaGPU::multipole_real()
   int eflag=1, vflag=1;
   double **f = atom->f;
   int nall = atom->nlocal + atom->nghost;
-  int inum;
+  int inum = atom->nlocal;
 
   bool success = true;
   int *ilist, *numneigh;
 
-  double sublo[3],subhi[3];
-  if (domain->triclinic == 0) {
-    sublo[0] = domain->sublo[0];
-    sublo[1] = domain->sublo[1];
-    sublo[2] = domain->sublo[2];
-    subhi[0] = domain->subhi[0];
-    subhi[1] = domain->subhi[1];
-    subhi[2] = domain->subhi[2];
-  } else {
-    domain->bbox(domain->sublo_lamda,domain->subhi_lamda,sublo,subhi);
-  }
-  inum = atom->nlocal;
+  double *sublo = domain->sublo;
+  double *subhi = domain->subhi;
 
-  amoeba_gpu_precompute(neighbor->ago, inum, nall, atom->x,
-                        atom->type, amtype, amgroup, rpole,
-                        nullptr, nullptr, nullptr,
-                        sublo, subhi, atom->tag,
-                        atom->nspecial, atom->special,
-                        atom->nspecial15, atom->special15,
-                        eflag, vflag, eflag_atom, vflag_atom,
-                        &ilist, &numneigh, success, atom->q, domain->boxlo, domain->prd);
-  if (!success)
-    error->one(FLERR,"Insufficient memory on accelerator");
+  precompute();
 
   // select the correct cutoff for the term
 

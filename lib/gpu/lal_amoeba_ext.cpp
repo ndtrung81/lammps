@@ -41,6 +41,8 @@ int amoeba_gpu_init(const int ntypes, const int max_amtype, const int max_amclas
                     const double *host_special_polar_piscale,
                     const double *host_special_polar_pscale,
                     const double *host_csix, const double *host_adisp,
+                    const int n_amclass, double **host_radmin, double **host_epsilon,
+                    double **host_radmin4, double **host_epsilon4,
                     const int nlocal, const int nall, const int max_nbors,
                     const int maxspecial, const int maxspecial15,
                     const double cell_size, int &gpu_mode, FILE *screen,
@@ -72,7 +74,8 @@ int amoeba_gpu_init(const int ntypes, const int max_amtype, const int max_amclas
                           host_special_repel, host_special_disp,
                           host_special_mpole, host_special_polar_wscale,
                           host_special_polar_piscale, host_special_polar_pscale,
-                          host_csix, host_adisp, nlocal, nall, max_nbors,
+                          host_csix, host_adisp, n_amclass, host_radmin, host_epsilon,
+                          host_radmin4, host_epsilon4, nlocal, nall, max_nbors,
                           maxspecial, maxspecial15, cell_size, screen, polar_dscale, polar_uscale);
 
   AMOEBAMF.device->world_barrier();
@@ -93,7 +96,8 @@ int amoeba_gpu_init(const int ntypes, const int max_amtype, const int max_amclas
           AMOEBAMF.init(ntypes, max_amtype, max_amclass, host_pdamp, host_thole, host_dirdamp,
                         host_amtype2class, host_special_hal, host_special_repel, host_special_disp,
                         host_special_mpole, host_special_polar_wscale, host_special_polar_piscale,
-                        host_special_polar_pscale, host_csix, host_adisp, nlocal, nall, max_nbors,
+                        host_special_polar_pscale, host_csix, host_adisp, n_amclass, host_radmin,
+                        host_epsilon, host_radmin4, host_epsilon4, nlocal, nall, max_nbors,
                         maxspecial, maxspecial15, cell_size, screen, polar_dscale, polar_uscale);
 
     AMOEBAMF.device->gpu_barrier();
@@ -127,6 +131,15 @@ int **amoeba_gpu_precompute(const int ago, const int inum_full, const int nall, 
                              nspecial, special, nspecial15, special15,
                              eflag_in, vflag_in, eatom, vatom,
                              ilist, jnum, success, host_q, boxlo, prd);
+}
+
+void amoeba_gpu_compute_hal(const int nall, double **host_xred, const int *host_amtype,
+                            const int *host_amtype2class, const bool eflag, const bool vflag,
+                            const double dhal, const double ghal, const double off2,
+                            const double cut2, double *ev, void **fred_ptr)
+{
+  AMOEBAMF.compute_hal(nall, host_xred, host_amtype, host_amtype2class, eflag, vflag, dhal, ghal,
+                       off2, cut2, ev, fred_ptr);
 }
 
 void amoeba_gpu_compute_multipole_real(const int ago, const int inum_full, const int nall,

@@ -47,6 +47,8 @@ class Amoeba : public BaseAmoeba<numtyp, acctyp> {
            const double *host_special_polar_piscale,
            const double *host_special_polar_pscale,
            const double *host_csix, const double *host_adisp,
+           const int n_amclass, double **host_radmin, double **host_epsilon,
+           double **host_radmin4, double **host_epsilon4,
            const int nlocal, const int nall, const int max_nbors,
            const int maxspecial, const int maxspecial15, const double cell_size,
            FILE *_screen,
@@ -55,6 +57,17 @@ class Amoeba : public BaseAmoeba<numtyp, acctyp> {
   /// Clear all host and device data
   /** \note This is called at the beginning of the init() routine **/
   void clear();
+
+  /// Compute the buffered 14-7 term
+  /** \param host_xred positions with the hydrogens moved towards their heavy atoms
+    * \param off2 square of the cutoff
+    * \param cut2 square of the distance where the switching function starts
+    * \param ev energy and 6 virial components, 0 if not requested
+    * \param fred_ptr forces on the reduced positions of the local atoms, 3 per atom **/
+  void compute_hal(const int nall, double **host_xred, const int *host_amtype,
+                   const int *host_amtype2class, const bool eflag, const bool vflag,
+                   const double dhal, const double ghal, const double off2,
+                   const double cut2, double *ev, void **fred_ptr);
 
   /// Returns memory usage on device per atom
   int bytes_per_atom(const int max_nbors) const;
@@ -69,6 +82,9 @@ class Amoeba : public BaseAmoeba<numtyp, acctyp> {
   UCL_D_Vec<numtyp4> coeff_amtype;
   /// csix = coeff_amclass.x; adisp = coeff_amclass.y;
   UCL_D_Vec<numtyp4> coeff_amclass;
+  /// radmin = coeff_hal.x; epsilon = coeff_hal.y; radmin4 = coeff_hal.z;
+  /// epsilon4 = coeff_hal.w; for each pair of classes
+  UCL_D_Vec<numtyp4> coeff_hal;
   /// Special amoeba values [0-4]:
   ///   sp_amoeba.x = special_hal
   ///   sp_amoeba.y = special_polar_pscale,
@@ -81,6 +97,15 @@ class Amoeba : public BaseAmoeba<numtyp, acctyp> {
 
   /// Number of atom types
   int _lj_types;
+
+  /// Number of atom classes + 1
+  int _nclass;
+
+  /// Reduced positions and classes, and the forces, energy, and virial of the hal term
+  UCL_Vector<numtyp4,numtyp4> _xred;
+  UCL_Vector<acctyp,acctyp> _fred, _ev_hal;
+
+  UCL_Kernel k_hal;
 
   numtyp _polar_dscale, _polar_uscale;
   numtyp _qqrd2e;

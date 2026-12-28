@@ -682,6 +682,132 @@ __kernel void k_amoeba_multipole(const __global numtyp4 *restrict x_,
 }
 
 /* ----------------------------------------------------------------------
+   hal = buffered 14-7 Vdwl interactions
+   adapted from Tinker ehal1c() routine
+   xred = positions with the hydrogens moved towards their heavy atom, w = class
+   coeff_hal = radmin, epsilon, and both for 1-4 neighbors, per pair of classes
+   fred = forces on the reduced positions, not yet divided between
+          a hydrogen and its heavy atom
+------------------------------------------------------------------------- */
+
+__kernel void k_amoeba_hal(const __global numtyp4 *restrict xred,
+                           const __global numtyp4 *restrict coeff_hal,
+                           const __global numtyp4 *restrict sp_amoeba,
+                           const __global int *dev_nbor,
+                           const __global int *dev_packed,
+                           __global acctyp3 *restrict fred,
+                           __global acctyp *restrict engv,
+                           const int eflag, const int vflag, const int inum,
+                           const int nbor_pitch, const int t_per_atom,
+                           const int nclass, const numtyp dhal, const numtyp ghal,
+                           const numtyp off2, const numtyp cut,
+                           const numtyp rtaper)
+{
+  int tid, ii, offset, i;
+  atom_info(t_per_atom,ii,tid,offset);
+
+  int n_stride;
+  local_allocate_store_pair();
+
+  acctyp3 f;
+  f.x=(acctyp)0; f.y=(acctyp)0; f.z=(acctyp)0;
+  acctyp energy, virial[6];
+  if (EVFLAG) {
+    energy=(acctyp)0;
+    for (int l=0; l<6; l++) virial[l]=(acctyp)0;
+  }
+
+  if (ii<inum) {
+    int numj, nbor, nbor_end;
+    nbor_info(dev_nbor,dev_packed,nbor_pitch,t_per_atom,ii,offset,i,numj,
+              n_stride,nbor_end,nbor);
+
+    const numtyp4 ix = xred[i];
+    const int iclass = ix.w;
+
+    for ( ; nbor<nbor_end; nbor+=n_stride) {
+
+      int jextra=dev_packed[nbor];
+      int j = jextra & NEIGHMASK15;
+      const int special_which = sbmask15(jextra);
+
+      const numtyp factor_hal = sp_amoeba[special_which].x;
+      if (factor_hal == (numtyp)0) continue;
+
+      const numtyp4 jx = xred[j];
+      numtyp xr = ix.x - jx.x;
+      numtyp yr = ix.y - jx.y;
+      numtyp zr = ix.z - jx.z;
+      numtyp r2 = xr*xr + yr*yr + zr*zr;
+      if (r2 > off2) continue;
+
+      // special_which = 3 is a 1-4 neighbor with its own sigma,epsilon
+
+      const int jclass = jx.w;
+      const numtyp4 coeff = coeff_hal[iclass*nclass+jclass];
+      numtyp rv = coeff.x;
+      numtyp eps = coeff.y;
+      if (special_which == 3) {
+        rv = coeff.z;
+        eps = coeff.w;
+      }
+      eps *= factor_hal;
+
+      numtyp r = ucl_sqrt(r2);
+      numtyp rv2 = rv*rv;
+      numtyp rv7 = rv2*rv2*rv2*rv;
+      numtyp r6 = r2*r2*r2;
+      numtyp rho = r6*r + ghal*rv7;
+      numtyp tau = (dhal+(numtyp)1.0) / (r + dhal*rv);
+      numtyp tau2 = tau*tau;
+      numtyp tau7 = tau2*tau2*tau2*tau;
+      numtyp dtau = tau / (dhal+(numtyp)1.0);
+      numtyp ratio = rv7/rho;
+      numtyp gtau = eps*tau7*r6*(ghal+(numtyp)1.0)*ratio*ratio;
+      numtyp e = eps*tau7*rv7*((ghal+(numtyp)1.0)*ratio-(numtyp)2.0);
+      numtyp de = (numtyp)-7.0 * (dtau*e+gtau);
+
+      // use energy switching if near the cutoff distance
+      // same function as c0 + c1*r + ... + c5*r^5 on the host, but written in
+      // t = 0 to 1, since the sum of powers of r is inaccurate in single precision
+
+      if (r > cut) {
+        const numtyp t = (r-cut)*rtaper;
+        const numtyp u = t*((numtyp)1.0-t);
+        const numtyp taper = (numtyp)1.0 -
+          t*t*t*((numtyp)10.0 + t*((numtyp)6.0*t-(numtyp)15.0));
+        const numtyp dtaper = (numtyp)-30.0*u*u*rtaper;
+        de = e*dtaper + de*taper;
+        e *= taper;
+      }
+
+      de *= ucl_recip(r);
+      numtyp dedx = de * xr;
+      numtyp dedy = de * yr;
+      numtyp dedz = de * zr;
+
+      f.x -= dedx;
+      f.y -= dedy;
+      f.z -= dedz;
+
+      if (EVFLAG && eflag) energy += e;
+      if (EVFLAG && vflag) {
+        virial[0] -= xr*dedx;
+        virial[1] -= yr*dedy;
+        virial[2] -= zr*dedz;
+        virial[3] -= yr*dedx;
+        virial[4] -= zr*dedx;
+        virial[5] -= zr*dedy;
+      }
+    } // nbor
+
+  } // ii<inum
+
+  store_answers(f,energy,virial,ii,inum,tid,t_per_atom,offset,eflag,vflag,
+                fred,engv);
+}
+
+/* ----------------------------------------------------------------------
   udirect2b = Ewald real direct field via list
   udirect2b computes the real space contribution of the permanent
    atomic multipole moments to the field via a neighbor list

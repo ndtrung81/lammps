@@ -363,7 +363,7 @@ class PairAmoeba : public Pair {
 
   // components of force field
 
-  void hal();
+  virtual void hal();
 
   virtual void repulsion();
   void damprep(double, double, double, double, double, double, double, double, int, double, double,

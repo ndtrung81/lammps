@@ -36,6 +36,7 @@ AmoebaT::Amoeba() : BaseAmoeba<numtyp,acctyp>(),
 template <class numtyp, class acctyp>
 AmoebaT::~Amoeba() {
   clear();
+  k_hal.clear();
 }
 
 template <class numtyp, class acctyp>
@@ -55,6 +56,8 @@ int AmoebaT::init(const int ntypes, const int max_amtype, const int max_amclass,
                   const double *host_special_polar_piscale,
                   const double *host_special_polar_pscale,
                   const double *host_csix, const double *host_adisp,
+                  const int n_amclass, double **host_radmin, double **host_epsilon,
+                  double **host_radmin4, double **host_epsilon4,
                   const int nlocal, const int nall, const int max_nbors,
                   const int maxspecial, const int maxspecial15,
                   const double cell_size, FILE *_screen,
@@ -69,6 +72,9 @@ int AmoebaT::init(const int ntypes, const int max_amtype, const int max_amclass,
                             "k_amoeba_short_nbor", "k_amoeba_special15");
   if (success!=0)
     return success;
+
+  // specific to AMOEBA
+  k_hal.set_function(*(this->pair_program),"k_amoeba_hal");
 
   // If atom type constants fit in shared memory use fast kernel
   int lj_types=ntypes;
@@ -114,12 +120,32 @@ int AmoebaT::init(const int ntypes, const int max_amtype, const int max_amclass,
   }
   ucl_copy(sp_amoeba,dview,5,false);
 
+  // buffered 14-7 coefficients for each pair of classes, classes start at 1
+
+  _nclass = n_amclass+1;
+  UCL_H_Vec<numtyp4> host_write3(_nclass*_nclass, *(this->ucl_device), UCL_WRITE_ONLY);
+  for (int i = 0; i < _nclass; i++)
+    for (int j = 0; j < _nclass; j++) {
+      numtyp4 v;
+      v.x = v.y = v.z = v.w = (numtyp)0;
+      if (i > 0 && j > 0) {
+        v.x = host_radmin[i][j];
+        v.y = host_epsilon[i][j];
+        v.z = host_radmin4[i][j];
+        v.w = host_epsilon4[i][j];
+      }
+      host_write3[i*_nclass+j] = v;
+    }
+
+  coeff_hal.alloc(_nclass*_nclass,*(this->ucl_device), UCL_READ_ONLY);
+  ucl_copy(coeff_hal,host_write3,false);
+
   _polar_dscale = polar_dscale;
   _polar_uscale = polar_uscale;
 
   _allocated=true;
   this->_max_bytes=coeff_amtype.row_bytes() + coeff_amclass.row_bytes()
-    + sp_amoeba.row_bytes() + this->_tep.row_bytes()
+    + coeff_hal.row_bytes() + sp_amoeba.row_bytes() + this->_tep.row_bytes()
     + this->_fieldp.row_bytes() + this->_thetai1.row_bytes()
     + this->_thetai2.row_bytes()  + this->_thetai3.row_bytes()
     + this->_igrid.row_bytes() + this->_cgrid_brick.row_bytes();
@@ -134,6 +160,10 @@ void AmoebaT::clear() {
 
   coeff_amtype.clear();
   coeff_amclass.clear();
+  coeff_hal.clear();
+  _xred.clear();
+  _fred.clear();
+  _ev_hal.clear();
   sp_amoeba.clear();
 
   this->clear_atomic();
@@ -142,6 +172,86 @@ void AmoebaT::clear() {
 template <class numtyp, class acctyp>
 double AmoebaT::host_memory_usage() const {
   return this->host_memory_usage_atomic()+sizeof(Amoeba<numtyp,acctyp>);
+}
+
+// ---------------------------------------------------------------------------
+// Calculate the buffered 14-7 term, precompute() must have been called before
+// ---------------------------------------------------------------------------
+template <class numtyp, class acctyp>
+void AmoebaT::compute_hal(const int nall, double **host_xred, const int *host_amtype,
+                          const int *host_amtype2class, const bool eflag_in,
+                          const bool vflag_in, const double dhal, const double ghal,
+                          const double off2, const double cut2, double *ev,
+                          void **fred_ptr) {
+  for (int m = 0; m < 7; m++) ev[m] = 0.0;
+  *fred_ptr = nullptr;
+
+  const int ainum=this->ans->inum();
+  if (ainum == 0) return;
+
+  if (nall > (int)_xred.cols()) {
+    const int n=static_cast<int>(static_cast<double>(nall)*1.10);
+    if (_xred.cols()==0) _xred.alloc(n,*(this->ucl_device),UCL_WRITE_ONLY,UCL_READ_ONLY);
+    else _xred.resize(n);
+  }
+  if (3*ainum > (int)_fred.cols()) {
+    const int n=static_cast<int>(static_cast<double>(ainum)*1.10)+1;
+    if (_fred.cols()==0) {
+      _fred.alloc(3*n,*(this->ucl_device),UCL_READ_ONLY,UCL_READ_WRITE);
+      _ev_hal.alloc(7*n,*(this->ucl_device),UCL_READ_ONLY,UCL_READ_WRITE);
+    } else {
+      _fred.resize(3*n);
+      _ev_hal.resize(7*n);
+    }
+  }
+
+  for (int i = 0; i < nall; i++) {
+    numtyp4 v;
+    v.x = host_xred[i][0];
+    v.y = host_xred[i][1];
+    v.z = host_xred[i][2];
+    v.w = host_amtype2class[host_amtype[i]];
+    _xred[i] = v;
+  }
+  _xred.update_device(nall,false);
+
+  // energy and virial are returned per atom (flag = 2) and summed here,
+  //   since they are not part of the answers of the other terms
+
+  const int eflag = eflag_in ? 2 : 0;
+  const int vflag = vflag_in ? 2 : 0;
+  const int nbor_pitch=this->nbor->nbor_pitch();
+  const double cut = sqrt(cut2);
+  const double width = sqrt(off2) - cut;
+  const numtyp _dhal=dhal, _ghal=ghal, _cut=cut;
+  const numtyp _rtaper = (width > 0.0) ? 1.0/width : 0.0;
+  this->_off2_hal = off2;
+
+  const int BX=this->block_size();
+  const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/
+                                     (BX/this->_threads_per_atom)));
+
+  this->time_pair.start();
+  k_hal.set_size(GX,BX);
+  k_hal.run(&_xred, &coeff_hal, &sp_amoeba, &this->nbor->dev_nbor,
+            &this->_nbor_data->begin(), &_fred, &_ev_hal, &eflag, &vflag,
+            &ainum, &nbor_pitch, &this->_threads_per_atom, &_nclass,
+            &_dhal, &_ghal, &this->_off2_hal, &_cut, &_rtaper);
+  this->time_pair.stop();
+
+  _fred.update_host(3*ainum,false);
+  *fred_ptr=_fred.host.begin();
+
+  const int nev = (eflag ? 1 : 0) + (vflag ? 6 : 0);
+  if (nev) {
+    _ev_hal.update_host(nev*ainum,false);
+    const int first = eflag ? 0 : 1;
+    for (int m = 0; m < nev; m++) {
+      double sum = 0.0;
+      for (int i = 0; i < ainum; i++) sum += _ev_hal[m*ainum+i];
+      ev[first+m] = sum;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

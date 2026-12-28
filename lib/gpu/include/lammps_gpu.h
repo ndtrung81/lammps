@@ -68,11 +68,18 @@ extern int amoeba_gpu_init(const int ntypes, const int max_amtype, const int max
                            const double *host_special_polar_wscale,
                            const double *host_special_polar_piscale,
                            const double *host_special_polar_pscale, const double *host_csix,
-                           const double *host_adisp, const int nlocal, const int nall,
+                           const double *host_adisp, const int n_amclass, double **host_radmin,
+                           double **host_epsilon, double **host_radmin4, double **host_epsilon4,
+                           const int nlocal, const int nall,
                            const int max_nbors, const int maxspecial, const int maxspecial15,
                            const double cell_size, int &gpu_mode, FILE *screen,
                            const double polar_dscale, const double polar_uscale);
 extern void amoeba_gpu_clear();
+extern void amoeba_gpu_compute_hal(const int nall, double **host_xred, const int *host_amtype,
+                                   const int *host_amtype2class, const bool eflag,
+                                   const bool vflag, const double dhal, const double ghal,
+                                   const double off2, const double cut2, double *ev,
+                                   void **fred_ptr);
 extern int **amoeba_gpu_precompute(const int ago, const int inum_full, const int nall,
                                    double **host_x, int *host_type, int *host_amtype,
                                    int *host_amgroup, double **host_rpole, double **host_uind,
