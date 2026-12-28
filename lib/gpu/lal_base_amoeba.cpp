@@ -38,6 +38,11 @@ BaseAmoebaT::BaseAmoeba() : _compiled(false), _max_bytes(0), short_nbor_polar_av
   _pme_failed=false;
   _solver_lists_avail=false;
   _extra_device=false;
+  _tq_frame_version=-1;
+  _tq_collect=false;
+  _tq_first=true;
+  _red_blocks=0;
+  _eflag_in=_vflag_in=_eatom=_vatom=false;
 }
 
 template <class numtyp, class acctyp>
@@ -74,6 +79,14 @@ BaseAmoebaT::~BaseAmoeba() {
   k_pcg_norm.clear();
   k_pcg_direction.clear();
   k_pcg_peek.clear();
+  k_pcg_udir.clear();
+  k_fmp.clear();
+  k_mpole_force.clear();
+  k_polar_force.clear();
+  k_tq_add.clear();
+  k_tq_force.clear();
+  k_tq_sum.clear();
+  k_rotate_mpole.clear();
 
   delete pair_program;
   delete pme_program;
@@ -104,7 +117,6 @@ int BaseAmoebaT::init_atomic(const int nlocal, const int nall,
   int gpu_nbor=0;
   if (device->gpu_mode()==Device<numtyp,acctyp>::GPU_HYB_NEIGH)
     gpu_nbor=2;
-
 
   _threads_per_atom=device->threads_per_charge();
 
@@ -142,7 +154,6 @@ int BaseAmoebaT::init_atomic(const int nlocal, const int nall,
                               _threads_per_atom);
   if (success!=0)
     return success;
-
 
   // Initialize timers for the selected GPU
   time_pair.init(*ucl_device);
@@ -245,6 +256,18 @@ void BaseAmoebaT::clear_atomic() {
   _pair_field.clear();
   _pair_precond.clear();
   _extra_device=false;
+
+  _tq.clear();
+  _tq_ev.clear();
+  _tq_sum.clear();
+  _tq_fmp.clear();
+  _tq_fphi.clear();
+  _tq_field.clear();
+  _tq_mat.clear();
+  _tq_frame.clear();
+  _tq_frame_version=-1;
+  _tq_collect=false;
+  _mpole.clear();
 
   dev_nspecial15.clear();
   dev_special15.clear();
@@ -400,7 +423,6 @@ int **BaseAmoebaT::precompute(const int ago, const int inum_full, const int nall
     dev_short_nbor.resize((2+_max_nbors)*_nmax);
   }
 
-
   return nbor->host_jlist.begin()-inum;
 }
 
@@ -414,7 +436,7 @@ void BaseAmoebaT::compute_multipole_real(const int /*ago*/, const int inum_full,
                                          const int /*nall*/, double ** /*host_x*/,
                                          int * /*host_type*/, int * /*host_amtype*/,
                                          int * /*host_amgroup*/, double ** /*host_rpole*/,
-                                         double */*host_pval*/, double * /*sublo*/,
+                                         double *host_pval, double * /*sublo*/,
                                          double * /*subhi*/, tagint * /*tag*/,
                                          int ** /*nspecial*/, tagint ** /*special*/,
                                          int * /*nspecial15*/, tagint ** /*special15*/,
@@ -425,6 +447,8 @@ void BaseAmoebaT::compute_multipole_real(const int /*ago*/, const int inum_full,
                                          const double aewald, const double felec,
                                          const double off2_mpole, double * /*host_q*/,
                                          double * /*boxlo*/, double * /*prd*/, void **tep_ptr) {
+  if (host_pval) send_extra(nullptr, nullptr, nullptr, nullptr, nullptr, host_pval);
+
   // ------------------- Resize _tep array ------------------------
 
   if (inum_full>_max_tep_size) {
@@ -443,9 +467,7 @@ void BaseAmoebaT::compute_multipole_real(const int /*ago*/, const int inum_full,
   //ans->copy_answers(eflag_in,vflag_in,eatom,vatom,red_blocks);
   //device->add_ans_object(ans);
 
-  // copy tep from device to host
-
-  _tep.update_host(_max_tep_size*3,false);
+  finish_torques();
 }
 
 // ---------------------------------------------------------------------------
@@ -453,14 +475,13 @@ void BaseAmoebaT::compute_multipole_real(const int /*ago*/, const int inum_full,
 //    of the permanent field
 // ---------------------------------------------------------------------------
 template <class numtyp, class acctyp>
-void BaseAmoebaT::compute_udirect2b(int *host_amtype, int *host_amgroup, double **host_rpole,
+void BaseAmoebaT::compute_udirect2b(int * /*host_amtype*/, int * /*host_amgroup*/, double ** /*host_rpole*/,
                                      double **host_uind, double **host_uinp, double *host_pval,
                                      const double aewald, const double off2_polar,
                                      void** fieldp_ptr) {
-  // all the necessary data arrays are already copied from host to device
+  // the multipoles are already copied from host to device
 
-  cast_extra_data(host_amtype, host_amgroup, host_rpole, host_uind, host_uinp, host_pval);
-  atom->add_extra_data();
+  send_extra(nullptr, nullptr, nullptr, host_uind, host_uinp, host_pval);
 
   if (_max_tep_size>_max_fieldp_size) {
     _max_fieldp_size = _max_tep_size;
@@ -484,14 +505,13 @@ void BaseAmoebaT::compute_udirect2b(int *host_amtype, int *host_amgroup, double 
 //    of the induced field
 // ---------------------------------------------------------------------------
 template <class numtyp, class acctyp>
-void BaseAmoebaT::compute_umutual2b(int *host_amtype, int *host_amgroup, double ** /*host_rpole*/,
+void BaseAmoebaT::compute_umutual2b(int * /*host_amtype*/, int * /*host_amgroup*/, double ** /*host_rpole*/,
                                     double **host_uind, double **host_uinp, double * /*host_pval*/,
                                     const double aewald, const double off2_polar,
                                     void** /*fieldp_ptr*/) {
   // only copy the necessary data arrays that are updated over the iterations
   // use nullptr for the other arrays that are already copied from host to device
-  cast_extra_data(host_amtype, host_amgroup, nullptr, host_uind, host_uinp, nullptr);
-  atom->add_extra_data();
+  send_extra(nullptr, nullptr, nullptr, host_uind, host_uinp, nullptr);
 
   // set the correct cutoff and alpha
   _off2_polar = off2_polar;
@@ -764,18 +784,17 @@ int BaseAmoebaT::fphi_mpole() {
 // Reneighbor on GPU if necessary, and then compute polar real-space
 // ---------------------------------------------------------------------------
 template <class numtyp, class acctyp>
-void BaseAmoebaT::compute_polar_real(int *host_amtype, int *host_amgroup,
-                                     double **host_rpole, double **host_uind,
-                                     double **host_uinp, double *host_pval,
+void BaseAmoebaT::compute_polar_real(int * /*host_amtype*/, int * /*host_amgroup*/,
+                                     double ** /*host_rpole*/, double **host_uind,
+                                     double **host_uinp, double * /*host_pval*/,
                                      const bool eflag_in, const bool vflag_in,
                                      const bool eatom, const bool vatom,
                                      const double aewald, const double felec,
                                      const double off2_polar, void **tep_ptr) {
 
-  // cast necessary data arrays from host to device
+  // the multipoles are already copied from host to device
 
-  cast_extra_data(host_amtype, host_amgroup, host_rpole, host_uind, host_uinp, host_pval);
-  atom->add_extra_data();
+  send_extra(nullptr, nullptr, nullptr, host_uind, host_uinp, nullptr);
 
   *tep_ptr=_tep.host.begin();
 
@@ -785,12 +804,19 @@ void BaseAmoebaT::compute_polar_real(int *host_amtype, int *host_amgroup,
   const int red_blocks=polar_real(_eflag,_vflag);
 
   // only copy answers (forces, energies and virial) back from the device
-  //   in the last kernel (which is polar_real here)
-  ans->copy_answers(eflag_in,vflag_in,eatom,vatom,red_blocks);
-  device->add_ans_object(ans);
-
-  // copy tep from device to host
-  _tep.update_host(_max_tep_size*3,false);
+  //   in the last kernel in a timestep (which is polar_real here,
+  //   unless compute_polar_kspace() is called next)
+  if (_tq_collect) {
+    _red_blocks=red_blocks;
+    _eflag_in=eflag_in;
+    _vflag_in=vflag_in;
+    _eatom=eatom;
+    _vatom=vatom;
+  } else {
+    ans->copy_answers(eflag_in,vflag_in,eatom,vatom,red_blocks);
+    device->add_ans_object(ans);
+  }
+  finish_torques();
 }
 
 // ---------------------------------------------------------------------------
@@ -1311,6 +1337,14 @@ void BaseAmoebaT::compile_kernels(UCL_Device &dev, const void *pair_str,
   k_pcg_norm.set_function(*pme_program, "k_pcg_norm");
   k_pcg_direction.set_function(*pme_program, "k_pcg_direction");
   k_pcg_peek.set_function(*pme_program, "k_pcg_peek");
+  k_fmp.set_function(*pme_program, "k_pme_fmp");
+  k_mpole_force.set_function(*pme_program, "k_pme_mpole_force");
+  k_polar_force.set_function(*pme_program, "k_pme_polar_force");
+  k_tq_add.set_function(*pme_program, "k_tq_add");
+  k_tq_force.set_function(*pme_program, "k_tq_force");
+  k_tq_sum.set_function(*pme_program, "k_tq_sum");
+  k_rotate_mpole.set_function(*pme_program, "k_rotate_mpole");
+  k_pcg_udir.set_function(*pme_program, "k_pcg_udir");
   #endif
 
   _compiled=true;
@@ -1604,6 +1638,270 @@ bool BaseAmoebaT::compute_induce(const SolverParams &p, const int *owner, const 
   epsold=errold;
   return true;
   #endif
+}
+
+// ---------------------------------------------------------------------------
+// Copy per-atom data to the device, unless rotate_multipoles() has set them there
+// ---------------------------------------------------------------------------
+template <class numtyp, class acctyp>
+void BaseAmoebaT::send_extra(int *amtype, int *amgroup, double **rpole, double **uind,
+                        double **uinp, double *pval) {
+  if (_extra_device) return;
+  cast_extra_data(amtype,amgroup,rpole,uind,uinp,pval);
+  atom->add_extra_data();
+}
+
+template <class numtyp, class acctyp>
+void BaseAmoebaT::update_extra(int *amtype, int *amgroup, double **rpole, double *pval) {
+  _extra_device=false;
+  send_extra(amtype,amgroup,rpole,nullptr,nullptr,pval);
+}
+
+// ---------------------------------------------------------------------------
+// Rotate the multipoles to the global frame for owned and ghost atoms
+// ---------------------------------------------------------------------------
+template <class numtyp, class acctyp>
+void BaseAmoebaT::rotate_multipoles(const int version, const int *frame, const double *mpole,
+                               const int *owner) {
+  int ainum=ans->inum();
+  int _nall=atom->nall();
+  UCL_Device &dev=*ucl_device;
+
+  if (version!=_tq_frame_version) {
+    if (8*ainum>(int)_tq_frame.cols()) {
+      const int n=static_cast<int>(static_cast<double>(ainum)*1.10)+1;
+      _tq_frame.clear();
+      _mpole.clear();
+      _tq_frame.alloc(8*n,dev,UCL_WRITE_ONLY,UCL_READ_ONLY);
+      _mpole.alloc(16*n,dev,UCL_WRITE_ONLY,UCL_READ_ONLY);
+    }
+    for (int i=0; i<8*ainum; i++) _tq_frame[i]=frame[i];
+    for (int i=0; i<16*ainum; i++) _mpole[i]=mpole[i];
+    _tq_frame.update_device(8*ainum,false);
+    _mpole.update_device(16*ainum,false);
+    send_owner(owner);
+    _tq_frame_version=version;
+  }
+
+  const int BX=block_size();
+  k_rotate_mpole.set_size(static_cast<int>(ceil(static_cast<double>(_nall)/BX)),BX);
+  k_rotate_mpole.run(&atom->x, &_tq_frame, &_mpole, &_pcg_owner, &atom->extra,
+                     &_nall);
+  _extra_device=true;
+}
+
+// ---------------------------------------------------------------------------
+// Direct field times polarizability, for the solver
+// ---------------------------------------------------------------------------
+template <class numtyp, class acctyp>
+void BaseAmoebaT::solver_direct(const SolverParams &p) {
+  int ainum=ans->inum();
+  const int BX=block_size();
+  if (_max_tep_size>_max_fieldp_size) {
+    _max_fieldp_size=_max_tep_size;
+    _fieldp.resize(_max_fieldp_size*6);
+  }
+  udirect2b(_eflag,_vflag);
+  acctyp gscale=1.0/p.felec, self=p.self;
+  int nset=p.nset;
+  k_pcg_udir.set_size(static_cast<int>(ceil(static_cast<double>(nset*ainum)/BX)),BX);
+  k_pcg_udir.run(&atom->extra, &_tq_field, &_fieldp, &_pcg_poli,
+                 &_pcg_udir, &_pcg_uind, &ainum, &gscale, &self, &nset);
+}
+
+// ---------------------------------------------------------------------------
+// Collect the torques of all terms on the device
+// ---------------------------------------------------------------------------
+template <class numtyp, class acctyp>
+bool BaseAmoebaT::collect_torques(const bool on) {
+  _tq_collect=false;
+  #ifdef LAL_AMOEBA_SOLVER
+  _tq_collect=on && !_pme_failed && FFT3d::available();
+  #endif
+  _tq_first=true;
+  _extra_device=false;
+  return _tq_collect;
+}
+
+template <class numtyp, class acctyp>
+void BaseAmoebaT::finish_torques() {
+  if (!_tq_collect) {
+    // copy tep from device to host
+    _tep.update_host(_max_tep_size*3,false);
+    return;
+  }
+
+  int ainum=ans->inum();
+  if (ainum==0) return;
+  if (3*ainum>(int)_tq.cols()) {
+    // only grows in the first term of a step, when there is nothing to keep
+    _tq.clear();
+    _tq.alloc(3*(static_cast<int>(static_cast<double>(ainum)*1.10)+1),*ucl_device,
+              UCL_READ_ONLY,UCL_READ_WRITE);
+  }
+
+  int first=_tq_first ? 1 : 0;
+  const int BX=block_size();
+  const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/BX));
+  k_tq_add.set_size(GX,BX);
+  k_tq_add.run(&_tep, &_tq, &ainum, &first);
+  _tq_first=false;
+}
+
+template <class numtyp, class acctyp>
+void BaseAmoebaT::collected_torques(void **tq_ptr) {
+  _tq.update_host(3*ans->inum(),false);
+  *tq_ptr=_tq.host.begin();
+  _tq_collect=false;
+}
+
+// ---------------------------------------------------------------------------
+// Reciprocal space part of the multipole term
+// ---------------------------------------------------------------------------
+template <class numtyp, class acctyp>
+bool BaseAmoebaT::compute_mpole_kspace(const PMEGrid &g,
+                                  const double *frac, const int *igrid, const double *mat,
+                                  const double felec) {
+  int ainum=ans->inum();
+  if (!_tq_collect || _tq_first || ainum==0) return false;
+  if (g.order>PME_MAX_ORDER || g.order<4) return false;
+  if (!pme_setup(g.nx,g.ny,g.nz,_pme_fft)) return false;
+
+  UCL_Device &dev=*ucl_device;
+  if (10*ainum>(int)_tq_fmp.cols()) {
+    const int n=static_cast<int>(static_cast<double>(ainum)*1.10)+1;
+    _tq_ev.clear();
+    _tq_fmp.clear();
+    _tq_fphi.clear();
+    _tq_field.clear();
+    _tq_ev.alloc(7*n,dev,UCL_READ_WRITE);
+    _tq_fmp.alloc(10*n,dev,UCL_READ_WRITE);
+    _tq_fphi.alloc(20*n,dev,UCL_READ_WRITE);
+    _tq_field.alloc(3*n,dev,UCL_READ_WRITE);
+  }
+
+  int nx=g.nx, ny=g.ny, nz=g.nz, _nall=atom->nall();
+  const int numel=nx*ny*nz;
+  pme_factors(_pme_qfac,_pme_qfac_version,g.qfac,numel,g.version);
+  pme_splines(frac,igrid,g.order);
+
+  // pme_splines() waits for the device, so the previous copy has finished
+
+  const int nmat=218;
+  if (_tq_mat.cols()==0) _tq_mat.alloc(nmat,dev,UCL_WRITE_ONLY,UCL_READ_ONLY);
+  for (int i=0; i<nmat; i++) _tq_mat[i]=mat[i];
+  _tq_mat.update_device(nmat,true);
+
+  const int BX=block_size();
+  const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/BX));
+  int dipole=0, second=0;
+  k_fmp.set_size(GX,BX);
+  k_fmp.run(&atom->extra, &_tq_mat, &_tq_fmp, &ainum, &_nall, &dipole);
+
+  _pme_grid.zero(numel);
+  k_pme_grid_mpole.set_size(GX,BX);
+  k_pme_grid_mpole.run(&_tq_fmp, &_thetai1, &_thetai2, &_thetai3,
+                             &_igrid, &_pme_grid, &_bsorder, &ainum,
+                             &nx, &ny, &nz, &second);
+
+  if (!pme_solve(g,_pme_fft,_pme_qfac,_pme_vfac,false,true))
+    return false;
+
+  k_pme_fphi_mpole.set_size(GX,BX);
+  k_pme_fphi_mpole.run(&_thetai1, &_thetai2, &_thetai3, &_igrid,
+                             &_pme_grid, &_tq_fphi, &_bsorder, &ainum,
+                             &nx, &ny, &nz);
+
+  numtyp qfelec=felec;
+  k_mpole_force.set_size(GX,BX);
+  k_mpole_force.run(&atom->extra, &_tq_mat, &_tq_fmp, &_tq_fphi, &ans->force, &_tq,
+                    &_tq_ev, &_tq_field, &ainum, &_nall, &qfelec);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Reciprocal space part of the polar term, and forces from all torques
+// ---------------------------------------------------------------------------
+template <class numtyp, class acctyp>
+bool BaseAmoebaT::compute_polar_kspace(const PMEGrid &g,
+                                  const double felec, const double self, double *evgrid,
+                                  double *ev) {
+  int ainum=ans->inum();
+  if (!pme_setup(g.nx,g.ny,g.nz,_pme_fft)) return false;
+
+  UCL_Device &dev=*ucl_device;
+  int nx=g.nx, ny=g.ny, nz=g.nz, _nall=atom->nall();
+  const int numel=nx*ny*nz;
+  pme_factors(_pme_qfac,_pme_qfac_version,g.qfac,numel,g.version);
+  if (evgrid)
+    pme_factors(_pme_vfac,_pme_vfac_version,g.vfac,numel,g.version);
+  pme_resize(_pme_fphi,40*_max_thetai_size,UCL_READ_ONLY,UCL_WRITE_ONLY);
+
+  const int BX=block_size();
+  const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/BX));
+
+  // potentials of the induced dipoles
+
+  numtyp a00=_tq_mat[200], a01=_tq_mat[201], a02=_tq_mat[202];
+  numtyp a10=_tq_mat[203], a11=_tq_mat[204], a12=_tq_mat[205];
+  numtyp a20=_tq_mat[206], a21=_tq_mat[207], a22=_tq_mat[208];
+
+  int nset=2;
+  _pme_grid.zero(numel);
+  k_pme_grid_uind.set_size(GX,BX);
+  k_pme_grid_uind.run(&atom->extra, &_thetai1, &_thetai2,
+                            &_thetai3, &_igrid, &_pme_grid,
+                            &_bsorder, &ainum, &_nall, &nx, &ny, &nz,
+                            &a00, &a01, &a02, &a10, &a11, &a12, &a20, &a21, &a22, &nset);
+
+  if (!pme_solve(g,_pme_fft,_pme_qfac,_pme_vfac,false,true))
+    return false;
+
+  k_pme_fphi_uind.set_size(GX,BX);
+  k_pme_fphi_uind.run(&_thetai1, &_thetai2, &_thetai3, &_igrid,
+                            &_pme_grid, &_pme_fphi, &_bsorder, &ainum,
+                            &nx, &ny, &nz);
+
+  // forces on the atoms, and forces from all torques
+
+  numtyp qfelec=felec, qself=self;
+  k_polar_force.set_size(GX,BX);
+  k_polar_force.run(&atom->extra, &_tq_mat, &_tq_fmp, &_tq_fphi, &_pme_fphi,
+                    &ans->force, &_tq, &_tq_ev, &ainum, &_nall, &qfelec, &qself);
+
+  k_tq_force.set_size(GX,BX);
+  k_tq_force.run(&atom->x, &_tq_frame, &_tq, &ans->force, &_tq_ev, &ainum);
+
+  ans->copy_answers(_eflag_in,_vflag_in,_eatom,_vatom,_red_blocks);
+  device->add_ans_object(ans);
+
+  const int GXsum=static_cast<int>(ceil(1024.0/BX));
+  int nsum=GXsum*BX;
+  if (_tq_sum.cols()==0) _tq_sum.alloc(7*nsum,dev,UCL_READ_ONLY,UCL_WRITE_ONLY);
+  k_tq_sum.set_size(GXsum,BX);
+  k_tq_sum.run(&_tq_ev, &_tq_sum, &ainum, &nsum);
+
+  // virial of the multipoles and induced dipoles on the grid
+
+  if (evgrid) {
+    int dipole=1, second=0;
+    k_fmp.set_size(GX,BX);
+    k_fmp.run(&atom->extra, &_tq_mat, &_tq_fmp, &ainum, &_nall, &dipole);
+    _pme_grid.zero(numel);
+    k_pme_grid_mpole.set_size(GX,BX);
+    k_pme_grid_mpole.run(&_tq_fmp, &_thetai1, &_thetai2, &_thetai3,
+                               &_igrid, &_pme_grid, &_bsorder, &ainum,
+                               &nx, &ny, &nz, &second);
+    if (!pme_solve(g,_pme_fft,_pme_qfac,_pme_vfac,true,false))
+      return false;
+    pme_sum_ev(g,evgrid);
+  }
+
+  _tq_sum.update_host(7*nsum,false);
+  for (int k=0; k<7; k++) ev[k]=0.0;
+  for (int i=0; i<nsum; i++)
+    for (int k=0; k<7; k++) ev[k]+=_tq_sum[7*i+k];
+  return true;
 }
 
 template class BaseAmoeba<PRECISION,ACC_PRECISION>;

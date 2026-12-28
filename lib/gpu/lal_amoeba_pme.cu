@@ -673,19 +673,21 @@ __kernel void k_pcg_udir(const __global numtyp4 *restrict extra,
                          const __global acctyp *restrict poli,
                          __global acctyp3 *restrict udir,
                          __global acctyp3 *restrict uind,
-                         const int inum, const acctyp scale, const acctyp self)
+                         const int inum, const acctyp scale, const acctyp self,
+                         const int nset)
 {
-  int i=GLOBAL_ID_X;
+  int ii=GLOBAL_ID_X;
 
-  if (i<inum) {
+  if (ii<nset*inum) {
+    const int i = (ii<inum) ? ii : ii-inum;
     const numtyp4 p = extra[i];
     const acctyp a = poli[i];
-    acctyp3 f = fieldp[i];
+    acctyp3 f = fieldp[ii];
     f.x = a*(f.x + self*p.y - scale*grad[3*i]);
     f.y = a*(f.y + self*p.z - scale*grad[3*i+1]);
     f.z = a*(f.z + self*p.w - scale*grad[3*i+2]);
-    udir[i] = f;
-    uind[i] = f;
+    udir[ii] = f;
+    uind[ii] = f;
   }
 }
 
