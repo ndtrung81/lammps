@@ -607,6 +607,8 @@ __kernel void k_pme_force_coeff(const __global numtyp4 *restrict frac,
 /* ----------------------------------------------------------------------
    kernels for the conjugate gradient solver of the induced dipoles
    the vectors have 3 values for each owned atom
+   nset = 1: one set of dipoles, which is used as uind and uinp
+          2: the vectors for uind are followed by those for uinp
 ------------------------------------------------------------------------- */
 
 /* ----------------------------------------------------------------------
@@ -617,18 +619,24 @@ __kernel void k_pme_force_coeff(const __global numtyp4 *restrict frac,
 __kernel void k_pcg_scatter(const __global acctyp3 *restrict vec,
                             const __global int *restrict owner,
                             __global numtyp4 *restrict extra,
-                            const int nall)
+                            const int nall, const int inum, const int nset)
 {
   int i=GLOBAL_ID_X;
 
   if (i<nall) {
-    const acctyp3 v = vec[owner[i]];
+    acctyp3 v = vec[owner[i]];
     numtyp4 u;
     u.x = v.x;
     u.y = v.y;
     u.z = v.z;
     u.w = (numtyp)0;
     extra[3*nall+i] = u;
+    if (nset==2) {
+      v = vec[inum+owner[i]];
+      u.x = v.x;
+      u.y = v.y;
+      u.z = v.z;
+    }
     extra[4*nall+i] = u;
   }
 }
@@ -673,12 +681,12 @@ __kernel void k_pcg_residual(const __global acctyp3 *restrict udir,
                              const __global acctyp3 *restrict field,
                              const __global acctyp *restrict poli,
                              __global acctyp3 *restrict rsd,
-                             const int inum, const int guess)
+                             const int inum, const int guess, const int nset)
 {
   int i=GLOBAL_ID_X;
 
-  if (i<inum) {
-    const acctyp pinv = (acctyp)1.0/poli[i];
+  if (i<nset*inum) {
+    const acctyp pinv = (acctyp)1.0/poli[(i<inum) ? i : i-inum];
     acctyp3 r = udir[i];
     if (guess) {
       const acctyp3 u = uind[i];
@@ -707,14 +715,16 @@ __kernel void k_pcg_product(const __global acctyp3 *restrict conj,
                             const __global acctyp3 *restrict zrsd,
                             __global acctyp3 *restrict vec,
                             __global acctyp *restrict sum,
-                            const int inum, const int nsum)
+                            const int inum, const int nsum, const int nset)
 {
   int m=GLOBAL_ID_X;
 
-  if (m<nsum) {
+  if (m<nset*nsum) {
+    const int first = (m<nsum) ? 0 : inum;
     acctyp s0=(acctyp)0, s1=(acctyp)0;
-    for (int i=m; i<inum; i+=nsum) {
-      const acctyp pinv = (acctyp)1.0/poli[i];
+    for (int k=(m<nsum) ? m : m-nsum; k<inum; k+=nsum) {
+      const int i = first+k;
+      const acctyp pinv = (acctyp)1.0/poli[k];
       const acctyp3 c = conj[i];
       const acctyp3 f = field[i];
       acctyp3 v;
@@ -740,11 +750,13 @@ __kernel void k_pcg_update(const __global acctyp3 *restrict conj,
                            const __global acctyp3 *restrict vec,
                            __global acctyp3 *restrict uind,
                            __global acctyp3 *restrict rsd,
-                           const int inum, const acctyp a)
+                           const int inum, const acctyp a0, const acctyp a1,
+                           const int nset)
 {
   int i=GLOBAL_ID_X;
 
-  if (i<inum) {
+  if (i<nset*inum) {
+    const acctyp a = (i<inum) ? a0 : a1;
     const acctyp3 c = conj[i];
     const acctyp3 v = vec[i];
     acctyp3 u = uind[i];
@@ -767,13 +779,15 @@ __kernel void k_pcg_update(const __global acctyp3 *restrict conj,
 __kernel void k_pcg_norm(const __global acctyp3 *restrict rsd,
                          const __global acctyp3 *restrict zrsd,
                          __global acctyp *restrict sum,
-                         const int inum, const int nsum)
+                         const int inum, const int nsum, const int nset)
 {
   int m=GLOBAL_ID_X;
 
-  if (m<nsum) {
+  if (m<nset*nsum) {
+    const int first = (m<nsum) ? 0 : inum;
     acctyp s0=(acctyp)0, s1=(acctyp)0;
-    for (int i=m; i<inum; i+=nsum) {
+    for (int k=(m<nsum) ? m : m-nsum; k<inum; k+=nsum) {
+      const int i = first+k;
       const acctyp3 r = rsd[i];
       const acctyp3 z = zrsd[i];
       s0 += r.x*z.x + r.y*z.y + r.z*z.z;
@@ -790,11 +804,13 @@ __kernel void k_pcg_norm(const __global acctyp3 *restrict rsd,
 
 __kernel void k_pcg_direction(const __global acctyp3 *restrict zrsd,
                               __global acctyp3 *restrict conj,
-                              const int inum, const acctyp b)
+                              const int inum, const acctyp b0, const acctyp b1,
+                              const int nset)
 {
   int i=GLOBAL_ID_X;
 
-  if (i<inum) {
+  if (i<nset*inum) {
+    const acctyp b = (i<inum) ? b0 : b1;
     acctyp3 z = zrsd[i];
     if (b != (acctyp)0) {
       const acctyp3 c = conj[i];
@@ -813,12 +829,12 @@ __kernel void k_pcg_direction(const __global acctyp3 *restrict zrsd,
 __kernel void k_pcg_peek(const __global acctyp3 *restrict rsd,
                          const __global acctyp *restrict poli,
                          __global acctyp3 *restrict uind,
-                         const int inum, const acctyp peek)
+                         const int inum, const acctyp peek, const int nset)
 {
   int i=GLOBAL_ID_X;
 
-  if (i<inum) {
-    const acctyp term = peek*poli[i];
+  if (i<nset*inum) {
+    const acctyp term = peek*poli[(i<inum) ? i : i-inum];
     const acctyp3 r = rsd[i];
     acctyp3 u = uind[i];
     u.x += term*r.x;

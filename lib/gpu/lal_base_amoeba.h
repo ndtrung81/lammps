@@ -33,6 +33,12 @@
 
 //#define ASYNC_DEVICE_COPY
 
+// the kernels of the induced dipole solver need the FFTs on the device
+
+#if !defined(USE_OPENCL) && !defined(USE_CUDART) && !defined(USE_HIP)
+#define LAL_AMOEBA_SOLVER
+#endif
+
 namespace LAMMPS_AL {
 
 template <class numtyp, class acctyp>
@@ -260,6 +266,48 @@ class BaseAmoeba {
     * \return false if not available, then nothing was computed **/
   bool compute_pme_coeff(const PMEGrid &g, const double *frac, const int *igrid, double *ev);
 
+  /// Settings of the induced dipole solver
+  struct SolverParams {
+    int nx, ny, nz;          ///< size of the grid
+    const double *qfac;      ///< convolution pre-factors
+    int qfac_version;        ///< changes whenever the pre-factors change
+    double a[3][3];          ///< conversion from Cartesian to fractional coordinates
+    double self;             ///< factor of the self term of the field
+    double aewald;           ///< Ewald coefficient
+    double off2_polar;       ///< square of the cutoff for the real space field
+    double off2_precond;     ///< square of the cutoff for the preconditioner
+    bool precond;            ///< use the preconditioner
+    bool guess;              ///< start from the dipoles in uind
+    double udiag;            ///< diagonal factor of the preconditioner
+    double peek;             ///< factor of the last update from the residual
+    int maxiter;             ///< maximum number of iterations
+    double tolerance;        ///< converged, if eps is smaller
+    double scale;            ///< eps = scale times the norm of the residual
+    int nset;                ///< 1 = same dipoles for uind and uinp, 2 = different ones
+    double felec;            ///< energy conversion factor used in compute_mpole_kspace()
+  };
+
+  /// Solve for the induced dipoles on the device, only for a single MPI rank
+  /** The direct and the mutual field of HIPPO are the same for uind and uinp,
+    * so that only one set of dipoles is needed. AMOEBA needs two sets.
+    * Must be called with the B-splines on the device
+    * \param owner index of the owned atom for each owned and ghost atom,
+    *              only used after the neighbor lists have changed
+    * \param pol polarizability of the owned atoms
+    * \param start 0 = use udir and uind from the host, after compute_udirect2b()
+    *              1 = compute udir on the device, use uind from the host
+    *              2 = compute udir on the device and start with uind = udir
+    *              1 and 2 need a multipole grid in the same step (only HIPPO), and return udir
+    * \param udir,udirp direct field times polarizability for the owned atoms
+    * \param uind,uinp initial guess on input and dipoles on output for the owned atoms
+    *             (udirp and uinp are not used for one set of dipoles)
+    * \param iter number of iterations
+    * \param eps,epsold error estimates of the last two iterations
+    * \return false if not available, then uind and uinp were not changed **/
+  bool compute_induce(const SolverParams &p, const int *owner, const double *pol,
+                      const int start, double **udir, double **udirp, double **uind,
+                      double **uinp, int &iter, double &eps, double &epsold);
+
   // -------------------------- DEVICE DATA -------------------------
 
   /// Device Properties and Atom and Neighbor storage
@@ -347,6 +395,24 @@ class BaseAmoeba {
   inline int block_size() { return _block_size; }
   inline void set_kernel(const int /*eflag*/, const int /*vflag*/) {}
 
+  // --------------------- INDUCED DIPOLE SOLVER ----------------------
+
+  UCL_Kernel k_pair_factors, k_dipole_field;
+  UCL_Kernel k_precond, k_pcg_scatter, k_pcg_residual, k_pcg_product, k_pcg_update;
+  UCL_Kernel k_pcg_norm, k_pcg_direction, k_pcg_peek;
+
+  /// 3 values per owned atom and set of dipoles, _pcg_poli has 1 value per atom
+  UCL_Vector<acctyp,acctyp> _pcg_udir, _pcg_uind, _pcg_poli;
+  UCL_D_Vec<acctyp> _pcg_rsd, _pcg_zrsd, _pcg_conj, _pcg_vec;
+  /// Partial sums for the dot products
+  UCL_Vector<acctyp,acctyp> _pcg_sum;
+  /// Index of the owned atom for each atom
+  UCL_Vector<int,int> _pcg_owner;
+  /// Neighbor list of the preconditioner, same layout as dev_short_nbor
+  UCL_D_Vec<int> dev_precond_nbor;
+  /// Factors of the dipole tensors for the pairs in dev_short_nbor and dev_precond_nbor
+  UCL_D_Vec<numtyp> _pair_field, _pair_precond;
+
   // --------------------------- TEXTURES -----------------------------
   UCL_Texture pos_tex;
   UCL_Texture q_tex;
@@ -393,6 +459,18 @@ class BaseAmoeba {
     if (vec.cols()==0) vec.alloc(n,*ucl_device,host_opt,dev_opt);
     else if (n>(int)vec.cols()) vec.resize(n);
   }
+
+  // parts of compute_induce()
+  bool _extra_device;         ///< true if atom->extra was set on the device
+  void send_owner(const int *owner);
+  void solver_setup(const SolverParams &p, const int *owner, const double *pol);
+  /// Compute the factors of the dipole tensors
+  virtual bool solver_pairs(const SolverParams & /*p*/) { return false; }
+  /// Compute the direct field on the device, if start > 0
+  virtual void solver_direct(const SolverParams & /*p*/) {}
+  bool solver_field(const SolverParams &p, UCL_D_Vec<acctyp> &vec);
+  void solver_precond(const SolverParams &p);
+  void solver_sums(const int nsum, const int nset, double *sum0, double *sum1);
 
   virtual int fphi_uind();
   virtual int fphi_mpole();

@@ -48,16 +48,6 @@ HippoT::~Hippo() {
   k_repulsion.clear();
   k_dispersion.clear();
   k_charge_transfer.clear();
-  k_precond.clear();
-  k_pair_factors.clear();
-  k_dipole_field.clear();
-  k_pcg_scatter.clear();
-  k_pcg_residual.clear();
-  k_pcg_product.clear();
-  k_pcg_update.clear();
-  k_pcg_norm.clear();
-  k_pcg_direction.clear();
-  k_pcg_peek.clear();
   k_fmp.clear();
   k_mpole_force.clear();
   k_polar_force.clear();
@@ -104,16 +94,9 @@ int HippoT::init(const int ntypes, const int max_amtype, const int max_amclass,
   k_dispersion.set_function(*(this->pair_program),"k_hippo_dispersion");
   k_charge_transfer.set_function(*(this->pair_program),"k_hippo_charge_transfer");
   #ifdef LAL_HIPPO_SOLVER
-  k_precond.set_function(*(this->pair_program),"k_hippo_precond");
-  k_pair_factors.set_function(*(this->pair_program),"k_hippo_pair_factors");
-  k_dipole_field.set_function(*(this->pair_program),"k_hippo_dipole_field");
-  k_pcg_scatter.set_function(*(this->pme_program),"k_pcg_scatter");
-  k_pcg_residual.set_function(*(this->pme_program),"k_pcg_residual");
-  k_pcg_product.set_function(*(this->pme_program),"k_pcg_product");
-  k_pcg_update.set_function(*(this->pme_program),"k_pcg_update");
-  k_pcg_norm.set_function(*(this->pme_program),"k_pcg_norm");
-  k_pcg_direction.set_function(*(this->pme_program),"k_pcg_direction");
-  k_pcg_peek.set_function(*(this->pme_program),"k_pcg_peek");
+  this->k_precond.set_function(*(this->pair_program),"k_hippo_precond");
+  this->k_pair_factors.set_function(*(this->pair_program),"k_hippo_pair_factors");
+  this->k_dipole_field.set_function(*(this->pair_program),"k_hippo_dipole_field");
   k_fmp.set_function(*(this->pme_program),"k_pme_fmp");
   k_mpole_force.set_function(*(this->pme_program),"k_pme_mpole_force");
   k_polar_force.set_function(*(this->pme_program),"k_pme_polar_force");
@@ -223,18 +206,6 @@ void HippoT::clear() {
   sp_polar.clear();
   sp_nonpolar.clear();
 
-  _pcg_udir.clear();
-  _pcg_uind.clear();
-  _pcg_poli.clear();
-  _pcg_rsd.clear();
-  _pcg_zrsd.clear();
-  _pcg_conj.clear();
-  _pcg_vec.clear();
-  _pcg_sum.clear();
-  _pcg_owner.clear();
-  dev_precond_nbor.clear();
-  _pair_field.clear();
-  _pair_precond.clear();
   _short_off2=(numtyp)-1;
 
   _tq.clear();
@@ -248,7 +219,7 @@ void HippoT::clear() {
   _tq_frame_version=-1;
   _tq_collect=false;
   _mpole.clear();
-  _extra_device=false;
+  this->_extra_device=false;
 
   this->clear_atomic();
 }
@@ -655,27 +626,15 @@ int HippoT::umutual2b(const int /*eflag*/, const int /*vflag*/) {
 template <class numtyp, class acctyp>
 void HippoT::send_extra(int *amtype, int *amgroup, double **rpole, double **uind,
                         double **uinp, double *pval) {
-  if (_extra_device) return;
+  if (this->_extra_device) return;
   this->cast_extra_data(amtype,amgroup,rpole,uind,uinp,pval);
   this->atom->add_extra_data();
 }
 
 template <class numtyp, class acctyp>
 void HippoT::update_extra(int *amtype, int *amgroup, double **rpole, double *pval) {
-  _extra_device=false;
+  this->_extra_device=false;
   send_extra(amtype,amgroup,rpole,nullptr,nullptr,pval);
-}
-
-template <class numtyp, class acctyp>
-void HippoT::send_owner(const int *owner) {
-  int _nall=this->atom->nall();
-  if (_nall>(int)_pcg_owner.cols()) {
-    _pcg_owner.clear();
-    _pcg_owner.alloc(static_cast<int>(static_cast<double>(_nall)*1.10)+1,*(this->ucl_device),
-                     UCL_WRITE_ONLY,UCL_READ_ONLY);
-  }
-  for (int i=0; i<_nall; i++) _pcg_owner[i]=owner[i];
-  _pcg_owner.update_device(_nall,false);
 }
 
 // ---------------------------------------------------------------------------
@@ -700,74 +659,22 @@ void HippoT::rotate_multipoles(const int version, const int *frame, const double
     for (int i=0; i<16*ainum; i++) _mpole[i]=mpole[i];
     _tq_frame.update_device(8*ainum,false);
     _mpole.update_device(16*ainum,false);
-    send_owner(owner);
+    this->send_owner(owner);
     _tq_frame_version=version;
   }
 
   const int BX=this->block_size();
   k_rotate_mpole.set_size(static_cast<int>(ceil(static_cast<double>(_nall)/BX)),BX);
-  k_rotate_mpole.run(&this->atom->x, &_tq_frame, &_mpole, &_pcg_owner, &this->atom->extra,
+  k_rotate_mpole.run(&this->atom->x, &_tq_frame, &_mpole, &this->_pcg_owner, &this->atom->extra,
                      &_nall);
-  _extra_device=true;
-}
-
-// ---------------------------------------------------------------------------
-// Allocate the vectors of the induced dipole solver
-// After reneighboring, also update what depends on the neighbor lists
-// ---------------------------------------------------------------------------
-template <class numtyp, class acctyp>
-void HippoT::solver_setup(const SolverParams &p, const int *owner, const double *pol) {
-  int ainum=this->ans->inum();
-  UCL_Device &dev=*(this->ucl_device);
-
-  if (3*ainum>(int)_pcg_udir.cols()) {
-    const int n=static_cast<int>(static_cast<double>(ainum)*1.10)+1;
-    _pcg_udir.clear();
-    _pcg_uind.clear();
-    _pcg_poli.clear();
-    _pcg_rsd.clear();
-    _pcg_zrsd.clear();
-    _pcg_conj.clear();
-    _pcg_vec.clear();
-    _pcg_udir.alloc(3*n,dev,UCL_READ_WRITE,UCL_READ_WRITE);
-    _pcg_uind.alloc(3*n,dev,UCL_READ_WRITE,UCL_READ_WRITE);
-    _pcg_poli.alloc(n,dev,UCL_WRITE_ONLY,UCL_READ_ONLY);
-    _pcg_rsd.alloc(3*n,dev,UCL_READ_WRITE);
-    _pcg_zrsd.alloc(3*n,dev,UCL_READ_WRITE);
-    _pcg_conj.alloc(3*n,dev,UCL_READ_WRITE);
-    _pcg_vec.alloc(3*n,dev,UCL_READ_WRITE);
-  }
-
-  if (this->_solver_lists_avail) return;
-
-  if (!_extra_device) send_owner(owner);
-
-  const double polmin=0.00000001;
-  for (int i=0; i<ainum; i++) _pcg_poli[i]=(pol[i]>polmin) ? pol[i] : polmin;
-  _pcg_poli.update_device(ainum,false);
-
-  if (p.precond) {
-    if (this->dev_short_nbor.cols()>dev_precond_nbor.cols()) {
-      dev_precond_nbor.clear();
-      dev_precond_nbor.alloc(this->dev_short_nbor.cols(),dev,UCL_READ_WRITE);
-    }
-    int nbor_pitch=this->nbor->nbor_pitch();
-    numtyp off2=p.off2_precond;
-    const int BX=this->block_size();
-    const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/(BX/this->_threads_per_atom)));
-    this->k_short_nbor.set_size(GX,BX);
-    this->k_short_nbor.run(&this->atom->x, &this->nbor->dev_nbor,
-                           &this->_nbor_data->begin(), &dev_precond_nbor, &off2, &ainum,
-                           &nbor_pitch, &this->_threads_per_atom);
-  }
-  this->_solver_lists_avail=true;
+  this->_extra_device=true;
 }
 
 // ---------------------------------------------------------------------------
 // Factors of the dipole tensors, they do not change during the iterations
 // ---------------------------------------------------------------------------
 template <class numtyp, class acctyp>
-bool HippoT::solver_pairs(const SolverParams &p) {
+bool HippoT::solver_pairs(const typename BaseAmoeba<numtyp,acctyp>::SolverParams &p) {
   int ainum=this->ans->inum();
   int _nall=this->atom->nall();
   int nbor_pitch=this->nbor->nbor_pitch();
@@ -776,16 +683,16 @@ bool HippoT::solver_pairs(const SolverParams &p) {
 
   build_short_nbor(this->_off2_polar);
 
-  k_pair_factors.set_size(GX,BX);
+  this->k_pair_factors.set_size(GX,BX);
   for (int precond=0; precond<(p.precond ? 2 : 1); precond++) {
-    UCL_D_Vec<int> &list=precond ? dev_precond_nbor : this->dev_short_nbor;
-    UCL_D_Vec<numtyp> &factors=precond ? _pair_precond : _pair_field;
+    UCL_D_Vec<int> &list=precond ? this->dev_precond_nbor : this->dev_short_nbor;
+    UCL_D_Vec<numtyp> &factors=precond ? this->_pair_precond : this->_pair_field;
     if (2*list.cols()>factors.cols()) {
       factors.clear();
       if (factors.alloc(2*list.cols(),*(this->ucl_device),UCL_READ_WRITE)!=UCL_SUCCESS)
         return this->pme_fail("not enough memory for the induced dipole solver on the GPU");
     }
-    k_pair_factors.run(&this->atom->x, &this->atom->extra, &coeff_amtype, &coeff_amclass,
+    this->k_pair_factors.run(&this->atom->x, &this->atom->extra, &coeff_amtype, &coeff_amclass,
                        &sp_polar, &this->nbor->dev_nbor, &this->_nbor_data->begin(), &list,
                        &factors, &ainum, &_nall, &nbor_pitch, &this->_threads_per_atom,
                        &this->_aewald, &precond);
@@ -794,185 +701,21 @@ bool HippoT::solver_pairs(const SolverParams &p) {
 }
 
 // ---------------------------------------------------------------------------
-// Mutual field of the dipoles in vec, stored in the first half of _fieldp
+// Direct field times polarizability, for the solver
 // ---------------------------------------------------------------------------
 template <class numtyp, class acctyp>
-bool HippoT::solver_field(const SolverParams &p, UCL_D_Vec<acctyp> &vec) {
-  int _nall=this->atom->nall();
-  const int BX=this->block_size();
-  k_pcg_scatter.set_size(static_cast<int>(ceil(static_cast<double>(_nall)/BX)),BX);
-  k_pcg_scatter.run(&vec, &_pcg_owner, &this->atom->extra, &_nall);
-
+void HippoT::solver_direct(const typename BaseAmoeba<numtyp,acctyp>::SolverParams &p) {
   int ainum=this->ans->inum();
-  int nbor_pitch=this->nbor->nbor_pitch();
-  k_dipole_field.set_size(static_cast<int>(ceil(static_cast<double>(ainum)/
-                                                (BX/this->_threads_per_atom))),BX);
-  k_dipole_field.run(&this->atom->x, &this->atom->extra, &this->nbor->dev_nbor,
-                     &this->_nbor_data->begin(), &this->dev_short_nbor, &_pair_field,
-                     &this->_fieldp, &ainum, &_nall, &nbor_pitch, &this->_threads_per_atom);
-  return this->compute_umutual1(p.nx,p.ny,p.nz,p.qfac,p.qfac_version,p.a,p.self,1);
-}
-
-// ---------------------------------------------------------------------------
-// Apply the preconditioner to the residual
-// ---------------------------------------------------------------------------
-template <class numtyp, class acctyp>
-void HippoT::solver_precond(const SolverParams &p) {
-  int ainum=this->ans->inum();
-  int nbor_pitch=this->nbor->nbor_pitch();
-  numtyp udiag=p.udiag;
   const int BX=this->block_size();
-  const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/(BX/this->_threads_per_atom)));
-
-  k_precond.set_size(GX,BX);
-  k_precond.run(&this->atom->x, &this->nbor->dev_nbor, &this->_nbor_data->begin(),
-                &dev_precond_nbor, &_pair_precond, &_pcg_owner, &_pcg_poli, &_pcg_rsd,
-                &_pcg_zrsd, &ainum, &nbor_pitch, &this->_threads_per_atom, &udiag);
-}
-
-// ---------------------------------------------------------------------------
-// Add up the partial sums of two dot products, waits for the device
-// ---------------------------------------------------------------------------
-template <class numtyp, class acctyp>
-void HippoT::solver_sums(const int nsum, double &sum0, double &sum1) {
-  _pcg_sum.update_host(2*nsum,false);
-  sum0=sum1=0.0;
-  for (int i=0; i<nsum; i++) {
-    sum0+=_pcg_sum[2*i];
-    sum1+=_pcg_sum[2*i+1];
+  if (this->_max_tep_size>this->_max_fieldp_size) {
+    this->_max_fieldp_size=this->_max_tep_size;
+    this->_fieldp.resize(this->_max_fieldp_size*6);
   }
-}
-
-// ---------------------------------------------------------------------------
-// Conjugate gradient solver for the induced dipoles, see PairHippoGPU::induce()
-// ---------------------------------------------------------------------------
-template <class numtyp, class acctyp>
-bool HippoT::compute_induce(const SolverParams &p, const int *owner, const double *pol,
-                            const int start, double **udir, double **uind, int &iter,
-                            double &eps, double &epsold) {
-  #ifndef LAL_HIPPO_SOLVER
-  return false;
-  #else
-  int ainum=this->ans->inum();
-  if (ainum==0 || this->_pme_failed || !FFT3d::available()) return false;
-
-  solver_setup(p,owner,pol);
-  this->_aewald=p.aewald;
-  this->_off2_polar=p.off2_polar;
-
-  const int BX=this->block_size();
-  const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/BX));
-
-  if (start==0) {
-    for (int i=0; i<ainum; i++)
-      for (int j=0; j<3; j++) _pcg_udir[3*i+j]=udir[i][j];
-    _pcg_udir.update_device(3*ainum,true);
-  } else {
-    if (this->_max_tep_size>this->_max_fieldp_size) {
-      this->_max_fieldp_size=this->_max_tep_size;
-      this->_fieldp.resize(this->_max_fieldp_size*6);
-    }
-    udirect2b(this->_eflag,this->_vflag);
-    acctyp gscale=1.0/p.felec, self=p.self;
-    k_pcg_udir.set_size(GX,BX);
-    k_pcg_udir.run(&this->atom->extra, &_tq_field, &this->_fieldp, &_pcg_poli, &_pcg_udir,
-                   &_pcg_uind, &ainum, &gscale, &self);
-  }
-  if (start<2) {
-    for (int i=0; i<ainum; i++)
-      for (int j=0; j<3; j++) _pcg_uind[3*i+j]=uind[i][j];
-    _pcg_uind.update_device(3*ainum,true);
-  }
-
-  // number of partial sums
-
-  const int GXsum=static_cast<int>(ceil(1024.0/BX));
-  int nsum=GXsum*BX;
-  if (_pcg_sum.cols()==0)
-    _pcg_sum.alloc(2*nsum,*(this->ucl_device),UCL_READ_ONLY,UCL_WRITE_ONLY);
-
-  if (!solver_pairs(p)) return false;
-
-  // without the preconditioner, zrsd is the same as rsd
-
-  UCL_D_Vec<acctyp> &zrsd=p.precond ? _pcg_zrsd : _pcg_rsd;
-
-  // initial residual and conjugate vector
-
-  int guess=p.guess ? 1 : 0;
-  if (guess && !solver_field(p,_pcg_uind.device)) return false;
-
-  k_pcg_residual.set_size(GX,BX);
-  k_pcg_residual.run(&_pcg_udir, &_pcg_uind, &this->_fieldp, &_pcg_poli, &_pcg_rsd,
-                     &ainum, &guess);
-  if (p.precond) solver_precond(p);
-
-  acctyp b=(acctyp)0;
-  k_pcg_direction.set_size(GX,BX);
-  k_pcg_direction.run(&zrsd, &_pcg_conj, &ainum, &b);
-
-  int niter=0;
-  double err=100.0, errold=100.0;
-  bool done=false;
-
-  while (!done) {
-    niter++;
-    if (!solver_field(p,_pcg_conj)) return false;
-
-    double pap, rz, rznew, rr;
-    k_pcg_product.set_size(GXsum,BX);
-    k_pcg_product.run(&_pcg_conj, &this->_fieldp, &_pcg_poli, &_pcg_rsd, &zrsd, &_pcg_vec,
-                      &_pcg_sum, &ainum, &nsum);
-    solver_sums(nsum,pap,rz);
-
-    acctyp a=(pap!=0.0) ? rz/pap : 0.0;
-    k_pcg_update.set_size(GX,BX);
-    k_pcg_update.run(&_pcg_conj, &_pcg_vec, &_pcg_uind, &_pcg_rsd, &ainum, &a);
-    if (p.precond) solver_precond(p);
-
-    k_pcg_norm.set_size(GXsum,BX);
-    k_pcg_norm.run(&_pcg_rsd, &zrsd, &_pcg_sum, &ainum, &nsum);
-    solver_sums(nsum,rznew,rr);
-
-    // check the convergence, same criteria as on the host
-
-    errold=err;
-    err=p.scale*sqrt(rr);
-    if (err<p.tolerance || err>errold || niter>=p.maxiter) done=true;
-
-    if (done) {
-      acctyp peek=p.peek;
-      k_pcg_peek.set_size(GX,BX);
-      k_pcg_peek.run(&_pcg_rsd, &_pcg_poli, &_pcg_uind, &ainum, &peek);
-    } else {
-      b=(rz!=0.0) ? rznew/rz : rznew;
-      k_pcg_direction.set_size(GX,BX);
-      k_pcg_direction.run(&zrsd, &_pcg_conj, &ainum, &b);
-    }
-  }
-
-  // leave the dipoles on the device for the polar terms
-
-  if (_extra_device) {
-    int _nall=this->atom->nall();
-    k_pcg_scatter.set_size(static_cast<int>(ceil(static_cast<double>(_nall)/BX)),BX);
-    k_pcg_scatter.run(&_pcg_uind, &_pcg_owner, &this->atom->extra, &_nall);
-  }
-
-  if (start>0) {
-    _pcg_udir.update_host(3*ainum,false);
-    for (int i=0; i<ainum; i++)
-      for (int j=0; j<3; j++) udir[i][j]=_pcg_udir[3*i+j];
-  }
-  _pcg_uind.update_host(3*ainum,false);
-  for (int i=0; i<ainum; i++)
-    for (int j=0; j<3; j++) uind[i][j]=_pcg_uind[3*i+j];
-
-  iter=niter;
-  eps=err;
-  epsold=errold;
-  return true;
-  #endif
+  udirect2b(this->_eflag,this->_vflag);
+  acctyp gscale=1.0/p.felec, self=p.self;
+  k_pcg_udir.set_size(static_cast<int>(ceil(static_cast<double>(ainum)/BX)),BX);
+  k_pcg_udir.run(&this->atom->extra, &_tq_field, &this->_fieldp, &this->_pcg_poli,
+                 &this->_pcg_udir, &this->_pcg_uind, &ainum, &gscale, &self);
 }
 
 // ---------------------------------------------------------------------------
@@ -1061,7 +804,7 @@ bool HippoT::collect_torques(const bool on) {
   _tq_collect=on && !this->_pme_failed && FFT3d::available();
   #endif
   _tq_first=true;
-  _extra_device=false;
+  this->_extra_device=false;
   return _tq_collect;
 }
 

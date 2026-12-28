@@ -231,8 +231,9 @@ bool hippo_gpu_compute_induce(const int *ngrid, const double *qfac, const int qf
   p.maxiter=maxiter;
   p.tolerance=tolerance;
   p.scale=scale;
+  p.nset=1;
   p.felec=felec;
-  return HIPPOMF.compute_induce(p,owner,pol,start,udir,uind,iter,eps,epsold);
+  return HIPPOMF.compute_induce(p,owner,pol,start,udir,nullptr,uind,nullptr,iter,eps,epsold);
 }
 
 // reciprocal space solvers for the entire grid

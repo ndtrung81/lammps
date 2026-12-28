@@ -37,6 +37,7 @@ BaseAmoebaT::BaseAmoeba() : _compiled(false), _max_bytes(0), short_nbor_polar_av
   _pme_qfac_version=_pme_qfac2_version=_pme_vfac_version=_pme_vfac2_version=-1;
   _pme_failed=false;
   _solver_lists_avail=false;
+  _extra_device=false;
 }
 
 template <class numtyp, class acctyp>
@@ -62,6 +63,17 @@ BaseAmoebaT::~BaseAmoeba() {
   k_pme_fphi_mpole.clear();
   k_pme_fphi_uind.clear();
   k_pme_force_coeff.clear();
+
+  k_precond.clear();
+  k_pair_factors.clear();
+  k_dipole_field.clear();
+  k_pcg_scatter.clear();
+  k_pcg_residual.clear();
+  k_pcg_product.clear();
+  k_pcg_update.clear();
+  k_pcg_norm.clear();
+  k_pcg_direction.clear();
+  k_pcg_peek.clear();
 
   delete pair_program;
   delete pme_program;
@@ -218,6 +230,20 @@ void BaseAmoebaT::clear_atomic() {
   _pme_fmp.clear();
   _pme_fphi.clear();
   _pme_ev.clear();
+
+  _pcg_udir.clear();
+  _pcg_uind.clear();
+  _pcg_poli.clear();
+  _pcg_rsd.clear();
+  _pcg_zrsd.clear();
+  _pcg_conj.clear();
+  _pcg_vec.clear();
+  _pcg_sum.clear();
+  _pcg_owner.clear();
+  dev_precond_nbor.clear();
+  _pair_field.clear();
+  _pair_precond.clear();
+  _extra_device=false;
 
   dev_nspecial15.clear();
   dev_special15.clear();
@@ -1264,6 +1290,13 @@ void BaseAmoebaT::compile_kernels(UCL_Device &dev, const void *pair_str,
   k_pme_fphi_mpole.set_function(*pme_program, "k_pme_fphi_mpole");
   k_pme_fphi_uind.set_function(*pme_program, "k_pme_fphi_uind");
   k_pme_force_coeff.set_function(*pme_program, "k_pme_force_coeff");
+  k_pcg_scatter.set_function(*pme_program, "k_pcg_scatter");
+  k_pcg_residual.set_function(*pme_program, "k_pcg_residual");
+  k_pcg_product.set_function(*pme_program, "k_pcg_product");
+  k_pcg_update.set_function(*pme_program, "k_pcg_update");
+  k_pcg_norm.set_function(*pme_program, "k_pcg_norm");
+  k_pcg_direction.set_function(*pme_program, "k_pcg_direction");
+  k_pcg_peek.set_function(*pme_program, "k_pcg_peek");
   #endif
 
   _compiled=true;
@@ -1301,6 +1334,262 @@ int BaseAmoebaT::add_onefive_neighbors() {
                   &_threads_per_atom);
 
   return GX;
+}
+
+// ---------------------------------------------------------------------------
+// Allocate the vectors of the induced dipole solver
+// After reneighboring, also update what depends on the neighbor lists
+// ---------------------------------------------------------------------------
+template <class numtyp, class acctyp>
+void BaseAmoebaT::solver_setup(const SolverParams &p, const int *owner, const double *pol) {
+  int ainum=ans->inum();
+  UCL_Device &dev=*ucl_device;
+
+  if (3*p.nset*ainum>(int)_pcg_udir.cols()) {
+    const int n=static_cast<int>(static_cast<double>(ainum)*1.10)+1;
+    const int n3=3*p.nset*n;
+    _pcg_udir.clear();
+    _pcg_uind.clear();
+    _pcg_poli.clear();
+    _pcg_rsd.clear();
+    _pcg_zrsd.clear();
+    _pcg_conj.clear();
+    _pcg_vec.clear();
+    _pcg_udir.alloc(n3,dev,UCL_READ_WRITE,UCL_READ_WRITE);
+    _pcg_uind.alloc(n3,dev,UCL_READ_WRITE,UCL_READ_WRITE);
+    _pcg_poli.alloc(n,dev,UCL_WRITE_ONLY,UCL_READ_ONLY);
+    _pcg_rsd.alloc(n3,dev,UCL_READ_WRITE);
+    _pcg_zrsd.alloc(n3,dev,UCL_READ_WRITE);
+    _pcg_conj.alloc(n3,dev,UCL_READ_WRITE);
+    _pcg_vec.alloc(n3,dev,UCL_READ_WRITE);
+  }
+
+  if (_solver_lists_avail) return;
+
+  if (!_extra_device) send_owner(owner);
+
+  const double polmin=0.00000001;
+  for (int i=0; i<ainum; i++) _pcg_poli[i]=(pol[i]>polmin) ? pol[i] : polmin;
+  _pcg_poli.update_device(ainum,false);
+
+  if (p.precond) {
+    if (dev_short_nbor.cols()>dev_precond_nbor.cols()) {
+      dev_precond_nbor.clear();
+      dev_precond_nbor.alloc(dev_short_nbor.cols(),dev,UCL_READ_WRITE);
+    }
+    int nbor_pitch=nbor->nbor_pitch();
+    numtyp off2=p.off2_precond;
+    const int BX=block_size();
+    const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/(BX/_threads_per_atom)));
+    k_short_nbor.set_size(GX,BX);
+    k_short_nbor.run(&atom->x, &nbor->dev_nbor,
+                           &_nbor_data->begin(), &dev_precond_nbor, &off2, &ainum,
+                           &nbor_pitch, &_threads_per_atom);
+  }
+  _solver_lists_avail=true;
+}
+
+// ---------------------------------------------------------------------------
+// Copy the index of the owned atom of each atom to the device
+// ---------------------------------------------------------------------------
+template <class numtyp, class acctyp>
+void BaseAmoebaT::send_owner(const int *owner) {
+  int _nall=atom->nall();
+  if (_nall>(int)_pcg_owner.cols()) {
+    _pcg_owner.clear();
+    _pcg_owner.alloc(static_cast<int>(static_cast<double>(_nall)*1.10)+1,*(ucl_device),
+                     UCL_WRITE_ONLY,UCL_READ_ONLY);
+  }
+  for (int i=0; i<_nall; i++) _pcg_owner[i]=owner[i];
+  _pcg_owner.update_device(_nall,false);
+}
+
+// ---------------------------------------------------------------------------
+// Mutual field of the dipoles in vec, stored in _fieldp
+// ---------------------------------------------------------------------------
+template <class numtyp, class acctyp>
+bool BaseAmoebaT::solver_field(const SolverParams &p, UCL_D_Vec<acctyp> &vec) {
+  int _nall=atom->nall();
+  int ainum=ans->inum();
+  int nset=p.nset;
+  const int BX=block_size();
+  k_pcg_scatter.set_size(static_cast<int>(ceil(static_cast<double>(_nall)/BX)),BX);
+  k_pcg_scatter.run(&vec, &_pcg_owner, &atom->extra, &_nall, &ainum, &nset);
+
+  int nbor_pitch=nbor->nbor_pitch();
+  k_dipole_field.set_size(static_cast<int>(ceil(static_cast<double>(ainum)/
+                                                (BX/_threads_per_atom))),BX);
+  k_dipole_field.run(&atom->x, &atom->extra, &nbor->dev_nbor,
+                     &_nbor_data->begin(), &dev_short_nbor, &_pair_field,
+                     &_fieldp, &ainum, &_nall, &nbor_pitch, &_threads_per_atom);
+  return compute_umutual1(p.nx,p.ny,p.nz,p.qfac,p.qfac_version,p.a,p.self,nset);
+}
+
+// ---------------------------------------------------------------------------
+// Apply the preconditioner to the residual
+// ---------------------------------------------------------------------------
+template <class numtyp, class acctyp>
+void BaseAmoebaT::solver_precond(const SolverParams &p) {
+  int ainum=ans->inum();
+  int nbor_pitch=nbor->nbor_pitch();
+  numtyp udiag=p.udiag;
+  const int BX=block_size();
+  const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/(BX/_threads_per_atom)));
+
+  k_precond.set_size(GX,BX);
+  k_precond.run(&atom->x, &nbor->dev_nbor, &_nbor_data->begin(),
+                &dev_precond_nbor, &_pair_precond, &_pcg_owner, &_pcg_poli, &_pcg_rsd,
+                &_pcg_zrsd, &ainum, &nbor_pitch, &_threads_per_atom, &udiag);
+}
+
+// ---------------------------------------------------------------------------
+// Add up the partial sums of two dot products for each set, waits for the device
+// ---------------------------------------------------------------------------
+template <class numtyp, class acctyp>
+void BaseAmoebaT::solver_sums(const int nsum, const int nset, double *sum0, double *sum1) {
+  _pcg_sum.update_host(2*nsum*nset,false);
+  for (int m=0; m<nset; m++) {
+    sum0[m]=sum1[m]=0.0;
+    for (int i=m*nsum; i<(m+1)*nsum; i++) {
+      sum0[m]+=_pcg_sum[2*i];
+      sum1[m]+=_pcg_sum[2*i+1];
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Conjugate gradient solver for the induced dipoles,
+//   see PairAmoebaGPU::induce() and PairHippoGPU::induce()
+// ---------------------------------------------------------------------------
+template <class numtyp, class acctyp>
+bool BaseAmoebaT::compute_induce(const SolverParams &p, const int *owner, const double *pol,
+                                 const int start, double **udir, double **udirp, double **uind,
+                                 double **uinp, int &iter, double &eps, double &epsold) {
+  #ifndef LAL_AMOEBA_SOLVER
+  return false;
+  #else
+  int ainum=ans->inum();
+  if (ainum==0 || _pme_failed || !FFT3d::available()) return false;
+
+  int nset=p.nset;
+  double **hdir[2]={udir,udirp};
+  double **hind[2]={uind,uinp};
+
+  solver_setup(p,owner,pol);
+  _aewald=p.aewald;
+  _off2_polar=p.off2_polar;
+
+  const int BX=block_size();
+  const int GX=static_cast<int>(ceil(static_cast<double>(nset*ainum)/BX));
+
+  if (start==0) {
+    for (int m=0; m<nset; m++)
+      for (int i=0; i<ainum; i++)
+        for (int j=0; j<3; j++) _pcg_udir[3*(m*ainum+i)+j]=hdir[m][i][j];
+    _pcg_udir.update_device(3*nset*ainum,true);
+  } else solver_direct(p);
+  if (start<2) {
+    for (int m=0; m<nset; m++)
+      for (int i=0; i<ainum; i++)
+        for (int j=0; j<3; j++) _pcg_uind[3*(m*ainum+i)+j]=hind[m][i][j];
+    _pcg_uind.update_device(3*nset*ainum,true);
+  }
+
+  // number of partial sums
+
+  int nsum=static_cast<int>(ceil(1024.0/BX))*BX;
+  const int GXsum=nset*nsum/BX;
+  if (2*nset*nsum>(int)_pcg_sum.cols()) {
+    _pcg_sum.clear();
+    _pcg_sum.alloc(2*nset*nsum,*ucl_device,UCL_READ_ONLY,UCL_WRITE_ONLY);
+  }
+
+  if (!solver_pairs(p)) return false;
+
+  // without the preconditioner, zrsd is the same as rsd
+
+  UCL_D_Vec<acctyp> &zrsd=p.precond ? _pcg_zrsd : _pcg_rsd;
+
+  // initial residual and conjugate vector
+
+  int guess=p.guess ? 1 : 0;
+  if (guess && !solver_field(p,_pcg_uind.device)) return false;
+
+  k_pcg_residual.set_size(GX,BX);
+  k_pcg_residual.run(&_pcg_udir, &_pcg_uind, &_fieldp, &_pcg_poli, &_pcg_rsd,
+                     &ainum, &guess, &nset);
+  if (p.precond) solver_precond(p);
+
+  acctyp b[2]={(acctyp)0,(acctyp)0};
+  k_pcg_direction.set_size(GX,BX);
+  k_pcg_direction.run(&zrsd, &_pcg_conj, &ainum, &b[0], &b[1], &nset);
+
+  int niter=0;
+  double err=100.0, errold=100.0;
+  bool done=false;
+
+  while (!done) {
+    niter++;
+    if (!solver_field(p,_pcg_conj)) return false;
+
+    double pap[2], rz[2], rznew[2], rr[2];
+    k_pcg_product.set_size(GXsum,BX);
+    k_pcg_product.run(&_pcg_conj, &_fieldp, &_pcg_poli, &_pcg_rsd, &zrsd, &_pcg_vec,
+                      &_pcg_sum, &ainum, &nsum, &nset);
+    solver_sums(nsum,nset,pap,rz);
+
+    acctyp a[2]={(acctyp)0,(acctyp)0};
+    for (int m=0; m<nset; m++)
+      if (pap[m]!=0.0) a[m]=rz[m]/pap[m];
+    k_pcg_update.set_size(GX,BX);
+    k_pcg_update.run(&_pcg_conj, &_pcg_vec, &_pcg_uind, &_pcg_rsd, &ainum, &a[0], &a[1], &nset);
+    if (p.precond) solver_precond(p);
+
+    k_pcg_norm.set_size(GXsum,BX);
+    k_pcg_norm.run(&_pcg_rsd, &zrsd, &_pcg_sum, &ainum, &nsum, &nset);
+    solver_sums(nsum,nset,rznew,rr);
+
+    // check the convergence, same criteria as on the host
+
+    errold=err;
+    err=p.scale*sqrt((nset==2 && rr[1]>rr[0]) ? rr[1] : rr[0]);
+    if (err<p.tolerance || err>errold || niter>=p.maxiter) done=true;
+
+    if (done) {
+      acctyp peek=p.peek;
+      k_pcg_peek.set_size(GX,BX);
+      k_pcg_peek.run(&_pcg_rsd, &_pcg_poli, &_pcg_uind, &ainum, &peek, &nset);
+    } else {
+      for (int m=0; m<nset; m++) b[m]=(rz[m]!=0.0) ? rznew[m]/rz[m] : rznew[m];
+      k_pcg_direction.set_size(GX,BX);
+      k_pcg_direction.run(&zrsd, &_pcg_conj, &ainum, &b[0], &b[1], &nset);
+    }
+  }
+
+  // leave the dipoles on the device for the polar terms
+
+  if (_extra_device) {
+    int _nall=atom->nall();
+    k_pcg_scatter.set_size(static_cast<int>(ceil(static_cast<double>(_nall)/BX)),BX);
+    k_pcg_scatter.run(&_pcg_uind, &_pcg_owner, &atom->extra, &_nall, &ainum, &nset);
+  }
+
+  if (start>0) {
+    _pcg_udir.update_host(3*nset*ainum,false);
+    for (int m=0; m<nset; m++)
+      for (int i=0; i<ainum; i++)
+        for (int j=0; j<3; j++) hdir[m][i][j]=_pcg_udir[3*(m*ainum+i)+j];
+  }
+  _pcg_uind.update_host(3*nset*ainum,false);
+  for (int m=0; m<nset; m++)
+    for (int i=0; i<ainum; i++)
+      for (int j=0; j<3; j++) hind[m][i][j]=_pcg_uind[3*(m*ainum+i)+j];
+
+  iter=niter;
+  eps=err;
+  epsold=errold;
+  return true;
+  #endif
 }
 
 template class BaseAmoeba<PRECISION,ACC_PRECISION>;

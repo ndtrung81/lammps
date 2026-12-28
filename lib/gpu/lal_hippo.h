@@ -113,46 +113,6 @@ class Hippo : public BaseAmoeba<numtyp, acctyp> {
                 const double aewald, const double felec, const double off2_polar,
                 void **tep_ptr);
 
-  /// Settings of the induced dipole solver
-  struct SolverParams {
-    int nx, ny, nz;          ///< size of the grid
-    const double *qfac;      ///< convolution pre-factors
-    int qfac_version;        ///< changes whenever the pre-factors change
-    double a[3][3];          ///< conversion from Cartesian to fractional coordinates
-    double self;             ///< factor of the self term of the field
-    double aewald;           ///< Ewald coefficient
-    double off2_polar;       ///< square of the cutoff for the real space field
-    double off2_precond;     ///< square of the cutoff for the preconditioner
-    bool precond;            ///< use the preconditioner
-    bool guess;              ///< start from the dipoles in uind
-    double udiag;            ///< diagonal factor of the preconditioner
-    double peek;             ///< factor of the last update from the residual
-    int maxiter;             ///< maximum number of iterations
-    double tolerance;        ///< converged, if eps is smaller
-    double scale;            ///< eps = scale times the norm of the residual
-    double felec;            ///< energy conversion factor used in compute_mpole_kspace()
-  };
-
-  /// Solve for the induced dipoles on the device, only for a single MPI rank
-  /** The direct and the mutual field of HIPPO are the same for uind and uinp,
-    * so that only one set of dipoles is needed.
-    * Must be called with the B-splines on the device
-    * \param owner index of the owned atom for each owned and ghost atom,
-    *              only used after the neighbor lists have changed
-    * \param pol polarizability of the owned atoms
-    * \param start 0 = use udir and uind from the host, after compute_udirect2b()
-    *              1 = compute udir on the device, use uind from the host
-    *              2 = compute udir on the device and start with uind = udir
-    *              1 and 2 need compute_mpole_kspace() in the same step, and return udir
-    * \param udir direct field times polarizability for the owned atoms
-    * \param uind initial guess on input and dipoles on output for the owned atoms
-    * \param iter number of iterations
-    * \param eps,epsold error estimates of the last two iterations
-    * \return false if not available, then uind was not changed **/
-  bool compute_induce(const SolverParams &p, const int *owner, const double *pol,
-                      const int start, double **udir, double **uind, int &iter, double &eps,
-                      double &epsold);
-
   /// Collect the torques of all terms on the device, only for a single MPI rank
   /** If on, the torques of the pairwise terms are not copied to the host, and the
     * answers are copied to the host by compute_polar_kspace() and not by
@@ -242,23 +202,8 @@ class Hippo : public BaseAmoeba<numtyp, acctyp> {
 
   UCL_Kernel k_repulsion, k_dispersion, k_charge_transfer;
 
-  // --------------------- INDUCED DIPOLE SOLVER ----------------------
-
-  UCL_Kernel k_pair_factors, k_dipole_field;
-  UCL_Kernel k_precond, k_pcg_scatter, k_pcg_residual, k_pcg_product, k_pcg_update;
-  UCL_Kernel k_pcg_norm, k_pcg_direction, k_pcg_peek, k_pcg_udir;
-
-  /// 3 values per owned atom, _pcg_poli has 1 value
-  UCL_Vector<acctyp,acctyp> _pcg_udir, _pcg_uind, _pcg_poli;
-  UCL_D_Vec<acctyp> _pcg_rsd, _pcg_zrsd, _pcg_conj, _pcg_vec;
-  /// Partial sums for the dot products
-  UCL_Vector<acctyp,acctyp> _pcg_sum;
-  /// Index of the owned atom for each atom
-  UCL_Vector<int,int> _pcg_owner;
-  /// Neighbor list of the preconditioner, same layout as dev_short_nbor
-  UCL_D_Vec<int> dev_precond_nbor;
-  /// Factors of the dipole tensors for the pairs in dev_short_nbor and dev_precond_nbor
-  UCL_D_Vec<numtyp> _pair_field, _pair_precond;
+  /// Direct field for the induced dipole solver
+  UCL_Kernel k_pcg_udir;
 
   // ------------------ TORQUES AND GRID FORCES -----------------------
 
@@ -285,7 +230,6 @@ class Hippo : public BaseAmoeba<numtyp, acctyp> {
   bool _allocated;
   numtyp _short_off2;                 ///< cutoff of dev_short_nbor, negative if out of date
   bool _tq_collect;                   ///< true if the torques are collected on the device
-  bool _extra_device;                 ///< true if atom->extra was set on the device
   bool _tq_first;                     ///< true if there are no torques in this step yet
   int _red_blocks;                    ///< for copying the answers after compute_polar_real()
   bool _eflag_in, _vflag_in, _eatom, _vatom;
@@ -295,7 +239,6 @@ class Hippo : public BaseAmoeba<numtyp, acctyp> {
   void build_short_nbor(numtyp off2);
   void send_extra(int *amtype, int *amgroup, double **rpole, double **uind, double **uinp,
                   double *pval);
-  void send_owner(const int *owner);
   int repulsion(const int eflag, const int vflag);
   int dispersion_real(const int eflag, const int vflag);
   int multipole_real(const int eflag, const int vflag);
@@ -304,11 +247,8 @@ class Hippo : public BaseAmoeba<numtyp, acctyp> {
   int polar_real(const int eflag, const int vflag);
 
   // parts of compute_induce()
-  void solver_setup(const SolverParams &p, const int *owner, const double *pol);
-  bool solver_pairs(const SolverParams &p);
-  bool solver_field(const SolverParams &p, UCL_D_Vec<acctyp> &vec);
-  void solver_precond(const SolverParams &p);
-  void solver_sums(const int nsum, double &sum0, double &sum1);
+  bool solver_pairs(const typename BaseAmoeba<numtyp,acctyp>::SolverParams &p);
+  void solver_direct(const typename BaseAmoeba<numtyp,acctyp>::SolverParams &p);
 
 };
 
