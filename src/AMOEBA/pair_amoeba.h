@@ -456,6 +456,8 @@ class PairAmoeba : public Pair {
 
   void assign_groups();
   void pbc_xred();
+  virtual void request_neigh_list();
+  virtual void setup_neigh_list();
   void precond_neigh();
   void choose(int);
   void mix();

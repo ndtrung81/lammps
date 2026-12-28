@@ -394,10 +394,9 @@ void PairAmoeba::compute(int eflag, int vflag)
   // re-create induce neighbor list
 
   if (neighbor->ago == 0) {
-    add_onefive_neighbors();
     if (amoeba) find_hydrogen_neighbors();
     find_multipole_neighbors();
-    if (poltyp == MUTUAL && pcgprec) precond_neigh();
+    setup_neigh_list();
   }
 
   // reset KSpace recip matrix if box size/shape change dynamically
@@ -1101,8 +1100,16 @@ void PairAmoeba::init_style()
 
   comm_reverse = 9;
 
-  // request standard neighbor list
+  request_neigh_list();
+}
 
+/* ----------------------------------------------------------------------
+   request standard neighbor list
+   may be replaced by accelerated styles that build their own list
+------------------------------------------------------------------------- */
+
+void PairAmoeba::request_neigh_list()
+{
   neighbor->add_request(this);
 }
 
@@ -1914,6 +1921,18 @@ void PairAmoeba::pbc_xred()
       }
     }
   }
+}
+
+/* ----------------------------------------------------------------------
+   prepare the neighbor list after it was built
+   augment it to include 1-5 neighbor flags
+   re-create list for the preconditioner of the induced dipole solver
+------------------------------------------------------------------------- */
+
+void PairAmoeba::setup_neigh_list()
+{
+  add_onefive_neighbors();
+  if (poltyp == MUTUAL && pcgprec) precond_neigh();
 }
 
 /* ----------------------------------------------------------------------

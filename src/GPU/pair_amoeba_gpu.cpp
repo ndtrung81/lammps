@@ -29,8 +29,7 @@
 #include "lammps_gpu.h"
 #include "math_const.h"
 #include "math_special.h"
-#include "my_page.h"
-#include "neigh_list.h"
+#include "neigh_request.h"
 #include "neighbor.h"
 #include "suffix.h"
 
@@ -139,6 +138,14 @@ void PairAmoebaGPU::init_style()
 
   double cell_size = sqrt(maxcut) + neighbor->skin;
 
+  // the GPU library builds the neighbor lists for the pairwise terms
+  // the short list for the preconditioner is only built if the solver runs on the CPU
+
+  precond_current = false;
+  if (poltyp == MUTUAL && pcgprec)
+    neighbor->add_request(this,NeighConst::REQ_OCCASIONAL)
+      ->set_cutoff_fixed(MIN(usolvcut,cell_size));
+
   int maxspecial=0;
   int maxspecial15=0;
   if (atom->molecular != Atom::ATOMIC) {
@@ -172,6 +179,42 @@ void PairAmoebaGPU::init_style()
         new AmoebaConvolutionGPU(lmp,this,nefft1,nefft2,nefft3,bsporder,INDUCE_GRIDC);
     }
   }
+}
+
+/* ----------------------------------------------------------------------
+   no neighbor list for the pairwise terms, see init_style()
+------------------------------------------------------------------------- */
+
+void PairAmoebaGPU::request_neigh_list() {}
+
+/* ----------------------------------------------------------------------
+   the GPU library adds the 1-5 neighbor flags to its own list
+------------------------------------------------------------------------- */
+
+void PairAmoebaGPU::setup_neigh_list()
+{
+  if (atom->nlocal + atom->nghost > NEIGHMASK15)
+    error->one(FLERR,"Pair amoeba/gpu neighbor list overflow");
+
+  precond_current = false;
+}
+
+/* ----------------------------------------------------------------------
+   build the list for the preconditioner, once after each reneighboring
+   the 1-5 neighbor flags are needed for the scale factors of HIPPO
+------------------------------------------------------------------------- */
+
+void PairAmoebaGPU::setup_precond()
+{
+  if (precond_current) return;
+  neighbor->build_one(list);
+  PairAmoeba::setup_neigh_list();
+  precond_current = true;
+
+  // precond_neigh() has changed the cutoff
+
+  if (use_ewald) choose(POLAR_LONG);
+  else choose(POLAR);
 }
 
 /* ----------------------------------------------------------------------
@@ -564,6 +607,7 @@ void PairAmoebaGPU::induce()
       if (pcgprec) {
         cfstyle = RSD;
         comm->forward_comm(this);
+        setup_precond();
         uscale0b(BUILD,rsd,rsdp,zrsd,zrsdp);
         uscale0b(APPLY,rsd,rsdp,zrsd,zrsdp);
         crstyle = ZRSD;
@@ -879,11 +923,7 @@ void PairAmoebaGPU::udirect2b(double **field, double **fieldp)
   amoeba_gpu_compute_udirect2b(amtype, amgroup, rpole, uind, uinp,
                                aewald, off2, &fieldp_pinned);
 
-  // rebuild dipole-dipole pair list and store pairwise dipole matrices
-  // done one atom at a time in real-space double loop over atoms & neighs
-  // NOTE: for the moment the tdipdip values are computed just in time in umutual2b()
-  //   so no need to call ubdirect2b_cpu().
-  // udirect2b_cpu();
+  // the tdipdip values are computed just in time in umutual2b()
 
   // accumulate the field and fieldp values from the GPU lib
   //   field and fieldp may already have some nonzero values from kspace (udirect1)
@@ -926,144 +966,6 @@ void PairAmoebaGPU::udirect2b(double **field, double **fieldp)
   }
 
 
-}
-
-/* ----------------------------------------------------------------------
-   udirect2b = Ewald real direct field via list
-   udirect2b computes the real space contribution of the permanent
-     atomic multipole moments to the field via a neighbor list
-------------------------------------------------------------------------- */
-
-void PairAmoebaGPU::udirect2b_cpu()
-{
-  int i,j,m,n,ii,jj,jextra,ndip,itype,jtype,igroup,jgroup;
-  double xr,yr,zr,r,r2;
-  double rr1,rr2,rr3,rr5;
-  double bfac,exp2a;
-  double ralpha,aefac;
-  double aesq2,aesq2n;
-  double pdi,pti;
-  double pgamma;
-  double damp,expdamp;
-  double scale3,scale5;
-  double scalek;
-  double bn[4],bcn[3];
-  double factor_uscale;
-
-  int inum,jnum;
-  int *ilist,*jlist,*numneigh,**firstneigh;
-
-  double **x = atom->x;
-
-  // neigh list
-
-  inum = list->inum;
-  ilist = list->ilist;
-  numneigh = list->numneigh;
-  firstneigh = list->firstneigh;
-
-  // NOTE: doesn't this have a problem if aewald is tiny ??
-
-  aesq2 = 2.0 * aewald * aewald;
-  aesq2n = 0.0;
-  if (aewald > 0.0) aesq2n = 1.0 / (MY_PIS*aewald);
-
-  // rebuild dipole-dipole pair list and store pairwise dipole matrices
-  // done one atom at a time in real-space double loop over atoms & neighs
-
-  int *neighptr;
-  double *tdipdip;
-
-  // compute the real space portion of the Ewald summation
-
-  for (ii = 0; ii < inum; ii++) {
-    i = ilist[ii];
-    itype = amtype[i];
-    igroup = amgroup[i];
-    jlist = firstneigh[i];
-    jnum = numneigh[i];
-
-    n = ndip = 0;
-    neighptr = ipage_dipole->vget();
-    tdipdip = dpage_dipdip->vget();
-
-    pdi = pdamp[itype];
-    pti = thole[itype];
-
-    // evaluate all sites within the cutoff distance
-
-    for (jj = 0; jj < jnum; jj++) {
-      jextra = jlist[jj];
-      j = jextra & NEIGHMASK15;
-
-      xr = x[j][0] - x[i][0];
-      yr = x[j][1] - x[i][1];
-      zr = x[j][2] - x[i][2];
-      r2 = xr*xr + yr* yr + zr*zr;
-      if (r2 > off2) continue;
-
-      jtype = amtype[j];
-      jgroup = amgroup[j];
-
-      if (igroup == jgroup) factor_uscale = polar_uscale;
-      else factor_uscale = 1.0;
-
-      r = sqrt(r2);
-      rr1 = 1.0 / r;
-      rr2 = rr1 * rr1;
-      rr3 = rr2 * rr1;
-      rr5 = 3.0 * rr2 * rr3;
-
-      // calculate the real space Ewald error function terms
-
-      ralpha = aewald * r;
-      bn[0] = erfc(ralpha) * rr1;
-      exp2a = exp(-ralpha*ralpha);
-      aefac = aesq2n;
-      for (m = 1; m <= 3; m++) {
-        bfac = m+m-1;
-        aefac = aesq2 * aefac;
-        bn[m] = (bfac*bn[m-1]+aefac*exp2a) * rr2;
-      }
-
-      // find terms needed later to compute mutual polarization
-
-      if (poltyp != DIRECT) {
-        scale3 = 1.0;
-        scale5 = 1.0;
-        damp = pdi * pdamp[jtype];
-        if (damp != 0.0) {
-          pgamma = MIN(pti,thole[jtype]);
-          damp = pgamma * cube(r/damp);
-          if (damp < 50.0) {
-            expdamp = exp(-damp);
-            scale3 = 1.0 - expdamp;
-            scale5 = 1.0 - expdamp*(1.0+damp);
-          }
-        }
-        scalek = factor_uscale;
-        bcn[0] = bn[1] - (1.0-scalek*scale3)*rr3;
-        bcn[1] = bn[2] - (1.0-scalek*scale5)*rr5;
-
-        neighptr[n++] = j;
-        tdipdip[ndip++] = -bcn[0] + bcn[1]*xr*xr;
-        tdipdip[ndip++] = bcn[1]*xr*yr;
-        tdipdip[ndip++] = bcn[1]*xr*zr;
-        tdipdip[ndip++] = -bcn[0] + bcn[1]*yr*yr;
-        tdipdip[ndip++] = bcn[1]*yr*zr;
-        tdipdip[ndip++] = -bcn[0] + bcn[1]*zr*zr;
-      } else {
-        if (comm->me == 0) printf("i = %d: j = %d: poltyp == DIRECT\n", i, j);
-      }
-
-    } // jj
-
-    firstneigh_dipole[i] = neighptr;
-    firstneigh_dipdip[i] = tdipdip;
-    numneigh_dipole[i] = n;
-    ipage_dipole->vgot(n);
-    dpage_dipdip->vgot(ndip);
-  }
 }
 
 /* ----------------------------------------------------------------------

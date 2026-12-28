@@ -100,6 +100,13 @@ class PairAmoebaGPU : public PairAmoeba {
   bool find_owners();
   bool induce_gpu(int, int &, double &, double &);
 
+  // the neighbor list on the CPU is only used by the preconditioner of the solver on the CPU
+
+  bool precond_current;    // false after reneighboring
+  void request_neigh_list() override;
+  void setup_neigh_list() override;
+  void setup_precond();
+
   // torques of all terms are collected on the GPU and converted to forces there
 
   bool torque_gpu;                    // true if this is done in the current step
@@ -124,7 +131,6 @@ class PairAmoebaGPU : public PairAmoeba {
   void host_multipoles_to_gpu();
 
   void precompute();
-  void udirect2b_cpu();
 
   template <class numtyp> void hal_force(const numtyp *);
   template <class numtyp> void compute_force_from_torque(const numtyp *, double **, double *);
