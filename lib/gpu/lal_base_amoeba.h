@@ -528,6 +528,10 @@ class BaseAmoeba {
                  const bool two=false);
   void pme_sum_ev(const PMEGrid &g, double *ev);
   bool pme_fail(const char *msg);
+  /// Number of blocks for spreading onto the grid, with _bsorder threads per atom
+  inline int spread_size(const int ainum, const int block) const {
+    return static_cast<int>(ceil(static_cast<double>(ainum)*_bsorder/block));
+  }
   template <class vec_t> void pme_resize(vec_t &vec, const int n, const enum UCL_MEMOPT host_opt,
                                          const enum UCL_MEMOPT dev_opt) {
     if (vec.cols()==0) vec.alloc(n,*ucl_device,host_opt,dev_opt);

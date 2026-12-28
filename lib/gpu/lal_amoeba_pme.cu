@@ -26,6 +26,10 @@
 
 #define pme_wrap(i, n) (((i) < 0) ? (i)+(n) : (((i) >= (n)) ? (i)-(n) : (i)))
 
+// Spreading onto the grid: bsorder threads per atom, one for each grid point ib in x,
+//   so that adjacent threads add to adjacent grid points, whose atomic operations
+//   are then combined
+
 /* ----------------------------------------------------------------------
    pme_grid_uind = spread the induced dipoles onto the grid
    uind goes to the real part and uinp to the imaginary part of the grid
@@ -46,14 +50,18 @@ __kernel void k_pme_grid_uind(const __global numtyp4 *restrict extra,
                               const numtyp a20, const numtyp a21, const numtyp a22,
                               const int nset)
 {
-  int ii=GLOBAL_ID_X;
+  const int iglobal = GLOBAL_ID_X;
+  const int ii = iglobal / bsorder;
+  const int ib = iglobal % bsorder;
 
   if (ii<inum) {
     const int nlpts = (bsorder-1) / 2;
-    const int ix0 = igrid[4*ii] - nlpts;
+    const int ix0 = igrid[4*ii] - nlpts + ib;
+    const int ix = pme_wrap(ix0,nx);
     const int iy0 = igrid[4*ii+1] - nlpts;
     const int iz0 = igrid[4*ii+2] - nlpts;
     const int istart = fast_mul(ii,bsorder);
+    const numtyp4 t = thetai1[istart+ib];
 
     const numtyp4 d = extra[3*nall+ii];
     const numtyp4 p = extra[4*nall+ii];
@@ -82,12 +90,9 @@ __kernel void k_pme_grid_uind(const __global numtyp4 *restrict extra,
         const numtyp term0p = fp1*uv10 + fp2*uv01;
         const numtyp term1p = fp0*uv00;
 
-        for (int ib=0; ib<bsorder; ib++) {
-          const numtyp4 t = thetai1[istart+ib];
-          __global numtyp2 *g = &grid[row + pme_wrap(ix0+ib,nx)];
-          atomicAdd(&g->x, term0d*t.x + term1d*t.y);
-          if (nset>1) atomicAdd(&g->y, term0p*t.x + term1p*t.y);
-        }
+        __global numtyp2 *g = &grid[row + ix];
+        atomicAdd(&g->x, term0d*t.x + term1d*t.y);
+        if (nset>1) atomicAdd(&g->y, term0p*t.x + term1p*t.y);
       }
     }
   }
@@ -290,14 +295,18 @@ __kernel void k_pme_grid_mpole(const __global numtyp *restrict fmp,
                                const int nx, const int ny, const int nz,
                                const int second)
 {
-  int ii=GLOBAL_ID_X;
+  const int iglobal = GLOBAL_ID_X;
+  const int ii = iglobal / bsorder;
+  const int ib = iglobal % bsorder;
 
   if (ii<inum) {
     const int nlpts = (bsorder-1) / 2;
-    const int ix0 = igrid[4*ii] - nlpts;
+    const int ix0 = igrid[4*ii] - nlpts + ib;
+    const int ix = pme_wrap(ix0,nx);
     const int iy0 = igrid[4*ii+1] - nlpts;
     const int iz0 = igrid[4*ii+2] - nlpts;
     const int istart = fast_mul(ii,bsorder);
+    const numtyp4 t = thetai1[istart+ib];
 
     numtyp q[10];
     for (int m=0; m<10; m++) q[m] = fmp[10*ii+m];
@@ -316,13 +325,10 @@ __kernel void k_pme_grid_mpole(const __global numtyp *restrict fmp,
         const numtyp term1 = q[1]*u.x*v.x + q[7]*u.y*v.x + q[8]*u.x*v.y;
         const numtyp term2 = q[4]*u.x*v.x;
 
-        for (int ib=0; ib<bsorder; ib++) {
-          const numtyp4 t = thetai1[istart+ib];
-          __global numtyp2 *g = &grid[row + pme_wrap(ix0+ib,nx)];
-          const numtyp val = term0*t.x + term1*t.y + term2*t.z;
-          if (second) atomicAdd(&g->y, val);
-          else atomicAdd(&g->x, val);
-        }
+        __global numtyp2 *g = &grid[row + ix];
+        const numtyp val = term0*t.x + term1*t.y + term2*t.z;
+        if (second) atomicAdd(&g->y, val);
+        else atomicAdd(&g->x, val);
       }
     }
   }
@@ -341,11 +347,14 @@ __kernel void k_pme_grid_coeff(const __global numtyp4 *restrict frac,
                                const int bsorder, const int inum,
                                const int nx, const int ny, const int nz)
 {
-  int ii=GLOBAL_ID_X;
+  const int iglobal = GLOBAL_ID_X;
+  const int ii = iglobal / bsorder;
+  const int ib = iglobal % bsorder;
 
   if (ii<inum) {
     const int nlpts = (bsorder-1) / 2;
-    const int ix0 = igrid[4*ii] - nlpts;
+    const int ix0 = igrid[4*ii] - nlpts + ib;
+    const int ix = pme_wrap(ix0,nx);
     const int iy0 = igrid[4*ii+1] - nlpts;
     const int iz0 = igrid[4*ii+2] - nlpts;
     const int istart = fast_mul(ii,bsorder);
@@ -358,10 +367,8 @@ __kernel void k_pme_grid_coeff(const __global numtyp4 *restrict frac,
         const numtyp term = v0*thetai2[istart+jb].x;
         const int iy = pme_wrap(iy0+jb,ny);
         const int row = (iz*ny + iy)*nx;
-        for (int ib=0; ib<bsorder; ib++) {
-          __global numtyp2 *g = &grid[row + pme_wrap(ix0+ib,nx)];
-          atomicAdd(&g->x, term*thetai1[istart+ib].x);
-        }
+        __global numtyp2 *g = &grid[row + ix];
+        atomicAdd(&g->x, term*thetai1[istart+ib].x);
       }
     }
   }

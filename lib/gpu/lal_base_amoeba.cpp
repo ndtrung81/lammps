@@ -974,7 +974,7 @@ bool BaseAmoebaT::compute_pme_mpole(const PMEGrid &g, const double *frac, const 
 
   int second=0;
   _pme_grid.zero(numel);
-  k_pme_grid_mpole.set_size(GX,BX);
+  k_pme_grid_mpole.set_size(spread_size(ainum,BX),BX);
   k_pme_grid_mpole.run(&_pme_fmp, &_thetai1, &_thetai2, &_thetai3, &_igrid, &_pme_grid,
                        &_bsorder, &ainum, &nx, &ny, &nz, &second);
 
@@ -1025,7 +1025,7 @@ bool BaseAmoebaT::compute_pme_uind(const PMEGrid &g, const double a[3][3], doubl
 
   _pme_grid.zero(numel);
   int nset=2;
-  k_pme_grid_uind.set_size(GX,BX);
+  k_pme_grid_uind.set_size(spread_size(ainum,BX),BX);
   k_pme_grid_uind.run(&atom->extra, &_thetai1, &_thetai2, &_thetai3, &_igrid,
                       &_pme_grid, &_bsorder, &ainum, &_nall, &nx, &ny, &nz,
                       &a00, &a01, &a02, &a10, &a11, &a12, &a20, &a21, &a22, &nset);
@@ -1067,7 +1067,7 @@ bool BaseAmoebaT::compute_pme_coeff(const PMEGrid &g, const double *frac, const 
   const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/BX));
 
   _pme_grid.zero(numel);
-  k_pme_grid_coeff.set_size(GX,BX);
+  k_pme_grid_coeff.set_size(spread_size(ainum,BX),BX);
   k_pme_grid_coeff.run(&_pme_frac, &_thetai1, &_thetai2, &_thetai3, &_igrid, &_pme_grid,
                        &_bsorder, &ainum, &nx, &ny, &nz);
 
@@ -1118,7 +1118,7 @@ bool BaseAmoebaT::compute_umutual1(const int nx, const int ny, const int nz,
   const int GXgrid=static_cast<int>(ceil(static_cast<double>(numel)/BX));
 
   _pme_grid.zero(numel);
-  k_pme_grid_uind.set_size(GX,BX);
+  k_pme_grid_uind.set_size(spread_size(ainum,BX),BX);
   k_pme_grid_uind.run(&atom->extra, &_thetai1, &_thetai2, &_thetai3, &_igrid,
                       &_pme_grid, &_bsorder, &ainum, &_nall,
                       &ngridx, &ngridy, &ngridz,
@@ -1821,7 +1821,7 @@ bool BaseAmoebaT::compute_mpole_kspace(const PMEGrid &g, const double *frac, con
     const bool ev=gmpole && evgrid;
 
     _pme_grid.zero(numel);
-    k_pme_grid_mpole.set_size(GX,BX);
+    k_pme_grid_mpole.set_size(spread_size(ainum,BX),BX);
     k_pme_grid_mpole.run(&_tq_fmp, &_thetai1, &_thetai2, &_thetai3, &_igrid, &_pme_grid,
                          &_bsorder, &ainum, &nx, &ny, &nz, &second);
 
@@ -1872,7 +1872,7 @@ bool BaseAmoebaT::compute_polar_kspace(const PMEGrid &g, const double felec, con
 
   int two=2;
   _pme_grid.zero(numel);
-  k_pme_grid_uind.set_size(GX,BX);
+  k_pme_grid_uind.set_size(spread_size(ainum,BX),BX);
   k_pme_grid_uind.run(&atom->extra, &_thetai1, &_thetai2,
                             &_thetai3, &_igrid, &_pme_grid,
                             &_bsorder, &ainum, &_nall, &nx, &ny, &nz,
@@ -1912,7 +1912,7 @@ bool BaseAmoebaT::compute_polar_kspace(const PMEGrid &g, const double felec, con
     k_fmp.set_size(GX,BX);
     k_fmp.run(&atom->extra, &_tq_mat, &_tq_fmp, &ainum, &_nall, &dipole);
     _pme_grid.zero(numel);
-    k_pme_grid_mpole.set_size(GX,BX);
+    k_pme_grid_mpole.set_size(spread_size(ainum,BX),BX);
     k_pme_grid_mpole.run(&_tq_fmp, &_thetai1, &_thetai2, &_thetai3,
                                &_igrid, &_pme_grid, &_bsorder, &ainum,
                                &nx, &ny, &nz, &second);
