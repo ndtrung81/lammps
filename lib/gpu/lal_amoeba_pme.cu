@@ -730,9 +730,12 @@ __kernel void k_pcg_residual(const __global acctyp3 *restrict udir,
   }
 }
 
+// Dot products of the solver: 8 values for each iteration in sum, for the two sets of dipoles
+//   conj*vec (0,1), rsd*zrsd before (2,3) and after the update (4,5), rsd*rsd (6,7)
+
 /* ----------------------------------------------------------------------
    pcg_product = matrix times conjugate vector, from the field of that vector
-   also partial sums of conj*vec and rsd*zrsd over every nsum-th atom
+   also adds up conj*vec and rsd*zrsd, each thread for every nsum-th atom
 ------------------------------------------------------------------------- */
 
 __kernel void k_pcg_product(const __global acctyp3 *restrict conj,
@@ -742,7 +745,8 @@ __kernel void k_pcg_product(const __global acctyp3 *restrict conj,
                             const __global acctyp3 *restrict zrsd,
                             __global acctyp3 *restrict vec,
                             __global acctyp *restrict sum,
-                            const int inum, const int nsum, const int nset)
+                            const int inum, const int nsum, const int nset,
+                            const int iter)
 {
   int m=GLOBAL_ID_X;
 
@@ -764,8 +768,9 @@ __kernel void k_pcg_product(const __global acctyp3 *restrict conj,
       const acctyp3 z = zrsd[i];
       s1 += r.x*z.x + r.y*z.y + r.z*z.z;
     }
-    sum[2*m] = s0;
-    sum[2*m+1] = s1;
+    __global acctyp *q = &sum[8*iter + ((m<nsum) ? 0 : 1)];
+    atomicAdd(&q[0], s0);
+    atomicAdd(&q[2], s1);
   }
 }
 
@@ -777,13 +782,14 @@ __kernel void k_pcg_update(const __global acctyp3 *restrict conj,
                            const __global acctyp3 *restrict vec,
                            __global acctyp3 *restrict uind,
                            __global acctyp3 *restrict rsd,
-                           const int inum, const acctyp a0, const acctyp a1,
-                           const int nset)
+                           const __global acctyp *restrict sum,
+                           const int inum, const int nset, const int iter)
 {
   int i=GLOBAL_ID_X;
 
   if (i<nset*inum) {
-    const acctyp a = (i<inum) ? a0 : a1;
+    const __global acctyp *q = &sum[8*iter + ((i<inum) ? 0 : 1)];
+    const acctyp a = (q[0] != (acctyp)0) ? q[2]/q[0] : (acctyp)0;
     const acctyp3 c = conj[i];
     const acctyp3 v = vec[i];
     acctyp3 u = uind[i];
@@ -800,13 +806,14 @@ __kernel void k_pcg_update(const __global acctyp3 *restrict conj,
 }
 
 /* ----------------------------------------------------------------------
-   pcg_norm = partial sums of rsd*zrsd and rsd*rsd over every nsum-th atom
+   pcg_norm = sums of rsd*zrsd and rsd*rsd, each thread for every nsum-th atom
 ------------------------------------------------------------------------- */
 
 __kernel void k_pcg_norm(const __global acctyp3 *restrict rsd,
                          const __global acctyp3 *restrict zrsd,
                          __global acctyp *restrict sum,
-                         const int inum, const int nsum, const int nset)
+                         const int inum, const int nsum, const int nset,
+                         const int iter)
 {
   int m=GLOBAL_ID_X;
 
@@ -820,24 +827,35 @@ __kernel void k_pcg_norm(const __global acctyp3 *restrict rsd,
       s0 += r.x*z.x + r.y*z.y + r.z*z.z;
       s1 += r.x*r.x + r.y*r.y + r.z*r.z;
     }
-    sum[2*m] = s0;
-    sum[2*m+1] = s1;
+    __global acctyp *q = &sum[8*iter + ((m<nsum) ? 4 : 5)];
+    atomicAdd(&q[0], s0);
+    atomicAdd(&q[2], s1);
   }
 }
 
 /* ----------------------------------------------------------------------
-   pcg_direction = new conjugate vector, the old one is not used if b is zero
+   pcg_direction = new conjugate vector, only from zrsd for the first one (iter < 0)
+   residual = rsd*rsd for both sets, in the memory of the host
 ------------------------------------------------------------------------- */
 
 __kernel void k_pcg_direction(const __global acctyp3 *restrict zrsd,
                               __global acctyp3 *restrict conj,
-                              const int inum, const acctyp b0, const acctyp b1,
-                              const int nset)
+                              const __global acctyp *restrict sum,
+                              __global acctyp *restrict residual,
+                              const int inum, const int nset, const int iter)
 {
   int i=GLOBAL_ID_X;
 
   if (i<nset*inum) {
-    const acctyp b = (i<inum) ? b0 : b1;
+    acctyp b = (acctyp)0;
+    if (iter>=0) {
+      const __global acctyp *q = &sum[8*iter + ((i<inum) ? 2 : 3)];
+      b = (q[0] != (acctyp)0) ? q[2]/q[0] : q[2];
+      if (i==0) {
+        residual[0] = sum[8*iter+6];
+        residual[1] = sum[8*iter+7];
+      }
+    }
     acctyp3 z = zrsd[i];
     if (b != (acctyp)0) {
       const acctyp3 c = conj[i];

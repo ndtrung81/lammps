@@ -456,8 +456,14 @@ class BaseAmoeba {
   /// 3 values per owned atom and set of dipoles, _pcg_poli has 1 value per atom
   UCL_Vector<acctyp,acctyp> _pcg_udir, _pcg_uind, _pcg_poli;
   UCL_D_Vec<acctyp> _pcg_rsd, _pcg_zrsd, _pcg_conj, _pcg_vec;
-  /// Partial sums for the dot products
-  UCL_Vector<acctyp,acctyp> _pcg_sum;
+  /// Dot products, 8 values per iteration
+  UCL_D_Vec<acctyp> _pcg_sum;
+  /// Square of the residual for both sets, written by the device to the memory of the host
+  UCL_H_Vec<acctyp> _pcg_residual;
+  /// Marks the kernel that writes _pcg_residual
+  UCL_Timer _pcg_marker;
+  /// Number of iterations in the previous time step
+  int _pcg_niter;
   /// Index of the owned atom for each atom
   UCL_Vector<int,int> _pcg_owner;
   /// Neighbor list of the preconditioner, same layout as dev_short_nbor
@@ -551,7 +557,7 @@ class BaseAmoeba {
   void solver_direct(const SolverParams &p);
   bool solver_field(const SolverParams &p, UCL_D_Vec<acctyp> &vec);
   void solver_precond(const SolverParams &p);
-  void solver_sums(const int nsum, const int nset, double *sum0, double *sum1);
+  void solver_direction(const SolverParams &p, UCL_D_Vec<acctyp> &zrsd, const int iter);
 
   // torques of all terms
   bool _tq_collect;                   ///< true if the torques are collected on the device

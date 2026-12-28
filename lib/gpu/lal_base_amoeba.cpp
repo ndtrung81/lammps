@@ -38,6 +38,7 @@ BaseAmoebaT::BaseAmoeba() : _compiled(false), _max_bytes(0), _short_off2(-1) {
   _pme_failed=false;
   _solver_lists_avail=false;
   _extra_device=false;
+  _pcg_niter=0;
   _tq_frame_version=-1;
   _tq_collect=false;
   _tq_first=true;
@@ -252,6 +253,8 @@ void BaseAmoebaT::clear_atomic() {
   _pcg_conj.clear();
   _pcg_vec.clear();
   _pcg_sum.clear();
+  _pcg_residual.clear();
+  _pcg_marker.clear();
   _pcg_owner.clear();
   dev_precond_nbor.clear();
   _pair_field.clear();
@@ -1510,18 +1513,22 @@ void BaseAmoebaT::solver_precond(const SolverParams &p) {
 }
 
 // ---------------------------------------------------------------------------
-// Add up the partial sums of two dot products for each set, waits for the device
+// Next direction, after iteration iter or the first one with iter = -1
+// The kernel also writes the residual of this iteration to the memory of the host,
+//   which avoids a copy operation and the waiting time of the device for it
 // ---------------------------------------------------------------------------
 template <class numtyp, class acctyp>
-void BaseAmoebaT::solver_sums(const int nsum, const int nset, double *sum0, double *sum1) {
-  _pcg_sum.update_host(2*nsum*nset,false);
-  for (int m=0; m<nset; m++) {
-    sum0[m]=sum1[m]=0.0;
-    for (int i=m*nsum; i<(m+1)*nsum; i++) {
-      sum0[m]+=_pcg_sum[2*i];
-      sum1[m]+=_pcg_sum[2*i+1];
-    }
-  }
+void BaseAmoebaT::solver_direction(const SolverParams &p, UCL_D_Vec<acctyp> &zrsd,
+                                   const int iter) {
+  #ifdef LAL_AMOEBA_SOLVER
+  int ainum=ans->inum();
+  int nset=p.nset, it=iter;
+  acctyp *residual=_pcg_residual.begin();
+  const int BX=block_size();
+  k_pcg_direction.set_size(static_cast<int>(ceil(static_cast<double>(nset*ainum)/BX)),BX);
+  k_pcg_direction.run(&zrsd, &_pcg_conj, &_pcg_sum, &residual, &ainum, &nset, &it);
+  _pcg_marker.stop();
+  #endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1562,13 +1569,19 @@ bool BaseAmoebaT::compute_induce(const SolverParams &p, const int *owner, const 
     _pcg_uind.update_device(3*nset*ainum,true);
   }
 
-  // number of partial sums
+  // number of threads for the dot products
 
   int nsum=static_cast<int>(ceil(1024.0/BX))*BX;
   const int GXsum=nset*nsum/BX;
-  if (2*nset*nsum>(int)_pcg_sum.cols()) {
+  const int numsum=8*(p.maxiter+1);
+  if (numsum>(int)_pcg_sum.cols()) {
     _pcg_sum.clear();
-    _pcg_sum.alloc(2*nset*nsum,*ucl_device,UCL_READ_ONLY,UCL_WRITE_ONLY);
+    _pcg_sum.alloc(numsum,*ucl_device,UCL_READ_WRITE);
+  }
+  _pcg_sum.zero(numsum);
+  if (_pcg_residual.cols()==0) {
+    _pcg_residual.alloc(2,*ucl_device,UCL_READ_WRITE);
+    _pcg_marker.init(*ucl_device);
   }
 
   if (!solver_pairs(p)) return false;
@@ -1587,51 +1600,47 @@ bool BaseAmoebaT::compute_induce(const SolverParams &p, const int *owner, const 
                      &ainum, &guess, &nset);
   if (p.precond) solver_precond(p);
 
-  acctyp b[2]={(acctyp)0,(acctyp)0};
-  k_pcg_direction.set_size(GX,BX);
-  k_pcg_direction.run(&zrsd, &_pcg_conj, &ainum, &b[0], &b[1], &nset);
+  solver_direction(p,zrsd,-1);
+  if (!solver_field(p,_pcg_conj)) return false;
 
-  int niter=0;
   double err=100.0, errold=100.0;
-  bool done=false;
+  int niter=0;
 
-  while (!done) {
-    niter++;
-    if (!solver_field(p,_pcg_conj)) return false;
-
-    double pap[2], rz[2], rznew[2], rr[2];
+  while (true) {
     k_pcg_product.set_size(GXsum,BX);
     k_pcg_product.run(&_pcg_conj, &_fieldp, &_pcg_poli, &_pcg_rsd, &zrsd, &_pcg_vec,
-                      &_pcg_sum, &ainum, &nsum, &nset);
-    solver_sums(nsum,nset,pap,rz);
-
-    acctyp a[2]={(acctyp)0,(acctyp)0};
-    for (int m=0; m<nset; m++)
-      if (pap[m]!=0.0) a[m]=rz[m]/pap[m];
+                      &_pcg_sum, &ainum, &nsum, &nset, &niter);
     k_pcg_update.set_size(GX,BX);
-    k_pcg_update.run(&_pcg_conj, &_pcg_vec, &_pcg_uind, &_pcg_rsd, &ainum, &a[0], &a[1], &nset);
+    k_pcg_update.run(&_pcg_conj, &_pcg_vec, &_pcg_uind, &_pcg_rsd, &_pcg_sum,
+                     &ainum, &nset, &niter);
     if (p.precond) solver_precond(p);
-
     k_pcg_norm.set_size(GXsum,BX);
-    k_pcg_norm.run(&_pcg_rsd, &zrsd, &_pcg_sum, &ainum, &nsum, &nset);
-    solver_sums(nsum,nset,rznew,rr);
+    k_pcg_norm.run(&_pcg_rsd, &zrsd, &_pcg_sum, &ainum, &nsum, &nset, &niter);
+    solver_direction(p,zrsd,niter);
+    niter++;
+
+    // keep the device busy while waiting for the residual: launch the field for the next
+    //   iteration, unless this is likely to be the last one.  If it is not needed,
+    //   it does no harm, since the direction and its field are not used any more
+
+    const bool next=(niter<_pcg_niter) && (niter<p.maxiter);
+    if (next && !solver_field(p,_pcg_conj)) return false;
+    _pcg_marker.sync_stop();
 
     // check the convergence, same criteria as on the host
 
+    const double rr=(nset==2 && _pcg_residual[1]>_pcg_residual[0]) ?
+      _pcg_residual[1] : _pcg_residual[0];
     errold=err;
-    err=p.scale*sqrt((nset==2 && rr[1]>rr[0]) ? rr[1] : rr[0]);
-    if (err<p.tolerance || err>errold || niter>=p.maxiter) done=true;
-
-    if (done) {
-      acctyp peek=p.peek;
-      k_pcg_peek.set_size(GX,BX);
-      k_pcg_peek.run(&_pcg_rsd, &_pcg_poli, &_pcg_uind, &ainum, &peek, &nset);
-    } else {
-      for (int m=0; m<nset; m++) b[m]=(rz[m]!=0.0) ? rznew[m]/rz[m] : rznew[m];
-      k_pcg_direction.set_size(GX,BX);
-      k_pcg_direction.run(&zrsd, &_pcg_conj, &ainum, &b[0], &b[1], &nset);
-    }
+    err=p.scale*sqrt(rr);
+    if (err<p.tolerance || err>errold || niter>=p.maxiter) break;
+    if (!next && !solver_field(p,_pcg_conj)) return false;
   }
+  _pcg_niter=niter;
+
+  acctyp peek=p.peek;
+  k_pcg_peek.set_size(GX,BX);
+  k_pcg_peek.run(&_pcg_rsd, &_pcg_poli, &_pcg_uind, &ainum, &peek, &nset);
 
   // leave the dipoles on the device for the polar terms
 
