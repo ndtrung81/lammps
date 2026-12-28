@@ -183,9 +183,10 @@ bool amoeba_gpu_compute_induce(const int *ngrid, const double *qfac, const int q
                                const double off2_polar, const double off2_precond,
                                const bool precond, const bool guess, const double udiag,
                                const double peek, const int maxiter, const double tolerance,
-                               const double scale, const int *owner, const double *pol,
-                               double **udir, double **udirp, double **uind, double **uinp,
-                               int &iter, double &eps, double &epsold) {
+                               const double scale, const double felec, const int *owner,
+                               const double *pol, const int start, double **udir, double **udirp,
+                               double **uind, double **uinp, int &iter, double &eps,
+                               double &epsold) {
   Amoeba<PRECISION,ACC_PRECISION>::SolverParams p;
   p.nx=ngrid[0];
   p.ny=ngrid[1];
@@ -206,8 +207,8 @@ bool amoeba_gpu_compute_induce(const int *ngrid, const double *qfac, const int q
   p.tolerance=tolerance;
   p.scale=scale;
   p.nset=2;
-  p.felec=1.0;
-  return AMOEBAMF.compute_induce(p,owner,pol,0,udir,udirp,uind,uinp,iter,eps,epsold);
+  p.felec=felec;
+  return AMOEBAMF.compute_induce(p,owner,pol,start,udir,udirp,uind,uinp,iter,eps,epsold);
 }
 
 // reciprocal space solvers for the entire grid
@@ -241,6 +242,38 @@ bool amoeba_gpu_pme_uind(const int *ngrid, const int order, const double *qfac,
                          double **fphid, double **fphip, double **fphidp) {
   return AMOEBAMF.compute_pme_uind(pme_grid(ngrid,order,qfac,nullptr,version,recip),
                                    a,fphid,fphip,fphidp);
+}
+
+bool amoeba_gpu_collect_torques(const bool on) {
+  return AMOEBAMF.collect_torques(on);
+}
+
+void amoeba_gpu_collected_torques(void **tq_ptr) {
+  AMOEBAMF.collected_torques(tq_ptr);
+}
+
+void amoeba_gpu_rotate_multipoles(const int version, const int *frame, const double *mpole,
+                                  const int *owner) {
+  AMOEBAMF.rotate_multipoles(version,frame,mpole,owner);
+}
+
+void amoeba_gpu_update_extra(int *host_amtype, int *host_amgroup, double **host_rpole) {
+  AMOEBAMF.update_extra(host_amtype,host_amgroup,host_rpole,nullptr);
+}
+
+bool amoeba_gpu_mpole_kspace(const int *ngrid, const int order, const double *qfac,
+                             const int version, const double recip[3][3], const double *frac,
+                             const int *igrid, const double *mat, const double felec) {
+  return AMOEBAMF.compute_mpole_kspace(pme_grid(ngrid,order,qfac,nullptr,version,recip),
+                                       frac,igrid,mat,felec);
+}
+
+bool amoeba_gpu_polar_kspace(const int *ngrid, const int order, const double *qfac,
+                             const double *vfac, const int version, const double recip[3][3],
+                             const double felec, const double self, double *evgrid,
+                             double *ev) {
+  return AMOEBAMF.compute_polar_kspace(pme_grid(ngrid,order,qfac,vfac,version,recip),
+                                       felec,self,evgrid,ev,2);
 }
 
 void amoeba_gpu_update_fieldp(void **fieldp_ptr) {

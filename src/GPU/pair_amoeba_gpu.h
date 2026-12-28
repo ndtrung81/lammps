@@ -46,7 +46,11 @@ class PairAmoebaGPU : public PairAmoeba {
   void umutual2b(double **, double **) override;
   void ufield0c(double **, double **) override;
   void polar_real() override;
+  void rotate_multipoles() override;
+  void multipole_kspace() override;
   void multipole_grid(double *) override;
+  void polar_kspace() override;
+  void polar_self() override;
   void polar_grid() override;
   void polar_grid_virial(double *) override;
 
@@ -87,7 +91,20 @@ class PairAmoebaGPU : public PairAmoeba {
   bool solver_owner_current;         // false after reneighboring
   bool solver_owner_valid;           // true if all ghost atoms have an owned atom
   bool find_owners();
-  bool induce_gpu(int &, double &, double &);
+  bool induce_gpu(int, int &, double &, double &);
+
+  // torques of all terms are collected on the GPU and converted to forces there
+
+  bool torque_gpu;                    // true if this is done in the current step
+  bool rpole_gpu;                     // true if the multipoles are rotated on the GPU, too
+  std::vector<int> torque_frame;      // atoms that define the local frame of each atom
+  std::vector<double> local_mpole;    // multipoles in the local frame, amtype, amgroup
+  int torque_frame_version;           // increased when one of both has changed
+
+  bool torque_possible();
+  void torque_start();
+  void torque_stop();
+  void torque_to_force(void *, double *);
 
   void precompute();
   void udirect2b_cpu();

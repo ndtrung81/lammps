@@ -339,9 +339,8 @@ class BaseAmoeba {
     * \param frac,igrid same as in compute_pme_mpole()
     * \param mat 218 values, see lal_amoeba_pme.cu
     * \return false if not available, then nothing was computed **/
-  bool compute_mpole_kspace(const PMEGrid &g,
-                            const double *frac, const int *igrid, const double *mat,
-                            const double felec);
+  bool compute_mpole_kspace(const PMEGrid &g, const double *frac, const int *igrid,
+                            const double *mat, const double felec);
 
   /// Forces from the reciprocal space part of the polar term and from all torques
   /** Must be called after compute_mpole_kspace() and compute_polar_real(),
@@ -350,9 +349,10 @@ class BaseAmoeba {
     * \param evgrid null or 7 sums over the grid for the virial of all multipoles
     * \param ev energy of compute_mpole_kspace(), and virial (xx, yy, zz, xy, xz, yz)
     *           of all torques and reciprocal space terms, without the one from evgrid
+    * \param nset 1 = same dipoles for uind and uinp, 2 = different ones
     * \return false if a FFT failed **/
-  bool compute_polar_kspace(const PMEGrid &g,
-                            const double felec, const double self, double *evgrid, double *ev);
+  bool compute_polar_kspace(const PMEGrid &g, const double felec, const double self,
+                            double *evgrid, double *ev, const int nset);
 
   // -------------------------- DEVICE DATA -------------------------
 

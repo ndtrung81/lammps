@@ -969,7 +969,8 @@ ucl_inline void pme_add_force(const __global numtyp *restrict b, const numtyp sc
 }
 
 /* ----------------------------------------------------------------------
-   pme_fmp = fractional multipoles, with dipole != 0 including the induced dipoles
+   pme_fmp = fractional multipoles, including the induced dipoles uinp with dipole = 1,
+             and uind with dipole = 2
 ------------------------------------------------------------------------- */
 
 __kernel void k_pme_fmp(const __global numtyp4 *restrict extra,
@@ -983,7 +984,7 @@ __kernel void k_pme_fmp(const __global numtyp4 *restrict extra,
     numtyp c[10], q[10];
     pme_cmp(extra,i,nall,c);
     if (dipole) {
-      const numtyp4 p = extra[4*nall+i];
+      const numtyp4 p = extra[(dipole==2 ? 3 : 4)*nall+i];
       c[1] += p.x;
       c[2] += p.y;
       c[3] += p.z;

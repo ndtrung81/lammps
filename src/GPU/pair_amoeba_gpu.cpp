@@ -71,6 +71,9 @@ PairAmoebaGPU::PairAmoebaGPU(LAMMPS *lmp) : PairAmoeba(lmp), gpu_mode(GPU_FORCE)
   solver_owner_valid = false;
   pme_ready = false;
   pme_vfac_version = -1;
+  torque_gpu = false;
+  torque_frame_version = 0;
+  rpole_gpu = false;
 
   gpu_hal_ready = true;
   gpu_repulsion_ready = false;         // always false for AMOEBA
@@ -102,6 +105,7 @@ void PairAmoebaGPU::compute(int eflag, int vflag)
     neighbor->build_topology();
   if (neighbor->ago == 0) solver_owner_current = false;
   precompute_done = false;
+  torque_gpu = false;
   PairAmoeba::compute(eflag, vflag);
 }
 
@@ -287,7 +291,6 @@ void PairAmoebaGPU::multipole_real()
   }
 
   int eflag=1, vflag=1;
-  double **f = atom->f;
   int nall = atom->nlocal + atom->nghost;
   int inum = atom->nlocal;
 
@@ -298,6 +301,10 @@ void PairAmoebaGPU::multipole_real()
   double *subhi = domain->subhi;
 
   precompute();
+
+  // this is the first term with torques
+
+  torque_start();
 
   // select the correct cutoff for the term
 
@@ -318,16 +325,7 @@ void PairAmoebaGPU::multipole_real()
                                     domain->boxlo, domain->prd, &tq_pinned);
 
 
-
-  // reference to the tep array from GPU lib
-
-  if (acc_float) {
-    auto *tq_ptr = (float *)tq_pinned;
-    compute_force_from_torque<float>(tq_ptr, f, virmpole); // fmpole
-  } else {
-    auto *tq_ptr = (double *)tq_pinned;
-    compute_force_from_torque<double>(tq_ptr, f, virmpole); // fmpole
-  }
+  if (!torque_gpu) torque_to_force(tq_pinned, virmpole);
 }
 
 /* ----------------------------------------------------------------------
@@ -369,27 +367,41 @@ void PairAmoebaGPU::induce()
     }
   }
 
-  // get the electrostatic field due to permanent multipoles
+  // if the multipoles were rotated on the GPU, induce_gpu() also computes the direct field
 
-  dfield0c(field,fieldp);
+  int start = 0;
+  if (rpole_gpu) {
+    start = pcgguess ? 2 : 1;
+    nfft1 = i_kspace->nx;
+    nfft2 = i_kspace->ny;
+    nfft3 = i_kspace->nz;
+    bsorder = i_kspace->order;
+    compute_qfac();
 
-  // need reverse_comm if dfield0c (i.e. udirect2b) is CPU-only
+  } else {
 
-  if (!gpu_udirect2b_ready) {
-    crstyle = FIELD;
-    comm->reverse_comm(this);
-  }
+    // get the electrostatic field due to permanent multipoles
 
-  // set induced dipoles to polarizability times direct field
+    dfield0c(field,fieldp);
 
-  for (i = 0; i < nlocal; i++) {
-    itype = amtype[i];
-    for (j = 0; j < 3; j++) {
-      udir[i][j] = polarity[itype] * field[i][j];
-      udirp[i][j] = polarity[itype] * fieldp[i][j];
-      if (pcgguess) {
-        uind[i][j] = udir[i][j];
-        uinp[i][j] = udirp[i][j];
+    // need reverse_comm if dfield0c (i.e. udirect2b) is CPU-only
+
+    if (!gpu_udirect2b_ready) {
+      crstyle = FIELD;
+      comm->reverse_comm(this);
+    }
+
+    // set induced dipoles to polarizability times direct field
+
+    for (i = 0; i < nlocal; i++) {
+      itype = amtype[i];
+      for (j = 0; j < 3; j++) {
+        udir[i][j] = polarity[itype] * field[i][j];
+        udirp[i][j] = polarity[itype] * fieldp[i][j];
+        if (pcgguess) {
+          uind[i][j] = udir[i][j];
+          uinp[i][j] = udirp[i][j];
+        }
       }
     }
   }
@@ -472,6 +484,7 @@ void PairAmoebaGPU::induce()
 
     if (use_pred && nualt == maxualt) {
       ulspred();
+      if (start) start = 1;
 
       double ***udalt = fixudalt->tstore;
       double ***upalt = fixupalt->tstore;
@@ -509,7 +522,8 @@ void PairAmoebaGPU::induce()
 
     // the GPU library can do the entire solver for a single MPI rank
 
-    done = induce_gpu(iter,eps,epsold);
+    done = induce_gpu(start,iter,eps,epsold);
+    if (!done && start) error->one(FLERR,"Cannot compute FFTs on the GPU");
 
     if (!done) {
 
@@ -754,7 +768,37 @@ bool PairAmoebaGPU::find_owners()
     solver_owner[i] = atom->map(atom->tag[i]);
     if ((solver_owner[i] < 0) || (solver_owner[i] >= nlocal)) solver_owner_valid = false;
   }
-  return solver_owner_valid;
+  if (!solver_owner_valid) return false;
+
+  // the atoms that define the local frames only change with the neighbor lists
+
+  // same for the multipoles in these frames
+  // for chiral sites, the signs of multipoles and y axis are only valid together,
+  // so later changes of both by chkpole() do not matter
+
+  const int *polaxe = atom->ivector[index_polaxe];
+  double **xyzaxis = atom->darray[index_xyzaxis];
+  double **pole = fixpole->astore;
+  torque_frame.resize(8*nlocal);
+  local_mpole.resize(16*nlocal);
+  for (int i = 0; i < nlocal; i++) {
+    int *frame = &torque_frame[8*i];
+    frame[0] = zaxis2local[i];
+    frame[1] = xaxis2local[i];
+    frame[2] = yaxis2local[i];
+    frame[3] = polaxe[i];
+    for (int j = 0; j < 3; j++) frame[4+j] = solver_owner[frame[j]];
+    const auto yaxisID = (tagint) ubuf(xyzaxis[i][1]).i;
+    frame[7] = (yaxisID > 0) - (yaxisID < 0);
+
+    double *mpole = &local_mpole[16*i];
+    for (int j = 0; j < 13; j++) mpole[j] = pole[i][j];
+    mpole[13] = 0.0;
+    mpole[14] = amtype[i];
+    mpole[15] = amgroup[i];
+  }
+  torque_frame_version++;
+  return true;
 }
 
 /* ----------------------------------------------------------------------
@@ -763,7 +807,7 @@ bool PairAmoebaGPU::find_owners()
    returns false if it is not available, then uind and uinp are unchanged
 ------------------------------------------------------------------------- */
 
-bool PairAmoebaGPU::induce_gpu(int &iter, double &eps, double &epsold)
+bool PairAmoebaGPU::induce_gpu(int start, int &iter, double &eps, double &epsold)
 {
   if ((comm->nprocs > 1) || !polar_rspace_flag || !polar_kspace_flag || (aewald < 1.0e-6) ||
       !gpu_udirect2b_ready || !gpu_umutual2b_ready)
@@ -791,8 +835,9 @@ bool PairAmoebaGPU::induce_gpu(int &iter, double &eps, double &epsold)
 
   return amoeba_gpu_compute_induce(ngrid, qfac, qfac_version, a, self, aewald, off2,
                                    off2_precond, pcgprec != 0, pcgguess != 0, udiag, pcgpeek,
-                                   politer, poleps, scale, solver_owner.data(),
-                                   solver_pol.data(), udir, udirp, uind, uinp, iter, eps, epsold);
+                                   politer, poleps, scale, electric / am_dielectric,
+                                   solver_owner.data(), solver_pol.data(), start, udir, udirp,
+                                   uind, uinp, iter, eps, epsold);
 }
 
 /* ----------------------------------------------------------------------
@@ -1396,7 +1441,6 @@ void PairAmoebaGPU::polar_real()
   }
 
   int eflag=1, vflag=1;
-  double **f = atom->f;
 
   double sublo[3],subhi[3];
   if (domain->triclinic == 0) {
@@ -1423,15 +1467,7 @@ void PairAmoebaGPU::polar_real()
                                 eflag, vflag, eflag_atom, vflag_atom,
                                 aewald, felec, off2, &tq_pinned);
 
-  // reference to the tep array from GPU lib
-
-  if (acc_float) {
-    auto *tep_ptr = (float *)tq_pinned;
-    compute_force_from_torque<float>(tep_ptr, f, virpolar); // fpolar
-  } else {
-    auto *tep_ptr = (double *)tq_pinned;
-    compute_force_from_torque<double>(tep_ptr, f, virpolar); // fpolar
-  }
+  if (!torque_gpu) torque_to_force(tq_pinned, virpolar);
 }
 
 /* ----------------------------------------------------------------------
@@ -1522,6 +1558,100 @@ void PairAmoebaGPU::host_splines()
 }
 
 /* ----------------------------------------------------------------------
+   multipole_kspace = KSpace portion of multipole interactions
+   if the torques are collected on the GPU, everything is done there
+   the virial and the energy are added in polar_kspace(). The virial of the
+   multipoles on the grid is skipped, since polar_kspace() would subtract it again
+------------------------------------------------------------------------- */
+
+void PairAmoebaGPU::multipole_kspace()
+{
+  if (torque_gpu) {
+    pme_ready = false;
+    nfft1 = m_kspace->nx;
+    nfft2 = m_kspace->ny;
+    nfft3 = m_kspace->nz;
+    bsorder = m_kspace->order;
+
+    moduli();
+    compute_qfac();
+    pme_atoms();
+
+    // conversion matrices for the GPU library
+
+    cart_to_frac();
+    frac_to_cart();
+    const int ngrid[3] = {nfft1, nfft2, nfft3};
+    double mat[218];
+    for (int i = 0; i < 10; i++) {
+      for (int j = 0; j < 10; j++) {
+        mat[10*i+j] = ctf[i][j];
+        mat[100+10*i+j] = ftc[i][j];
+      }
+    }
+    for (int i = 0; i < 3; i++) {
+      for (int j = 0; j < 3; j++) {
+        mat[200+3*i+j] = ngrid[i] * recip[i][j];
+        mat[209+3*i+j] = ngrid[j] * recip[i][j];
+      }
+    }
+
+    pme_ready = amoeba_gpu_mpole_kspace(ngrid, bsorder, qfac, qfac_version, recip,
+                                        pme_frac.data(), pme_igrid.data(), mat,
+                                        electric / am_dielectric);
+    if (pme_ready) return;
+    torque_stop();
+  }
+
+  PairAmoeba::multipole_kspace();
+}
+
+/* ----------------------------------------------------------------------
+   polar_kspace = KSpace portion of induced dipole polarization
+   if the torques are collected on the GPU, this also adds the self term,
+   the forces from all torques, and what is left from multipole_kspace()
+------------------------------------------------------------------------- */
+
+void PairAmoebaGPU::polar_kspace()
+{
+  if (!torque_gpu) {
+    PairAmoeba::polar_kspace();
+    return;
+  }
+
+  nfft1 = p_kspace->nx;
+  nfft2 = p_kspace->ny;
+  nfft3 = p_kspace->nz;
+  bsorder = p_kspace->order;
+  if (vflag_global) pme_virial_factors();
+
+  const int ngrid[3] = {nfft1, nfft2, nfft3};
+  const double felec = electric / am_dielectric;
+  const double self = (4.0/3.0) * felec * cube(aewald) / MY_PIS;
+  double evgrid[7],ev[7];
+
+  if (!amoeba_gpu_polar_kspace(ngrid, bsorder, qfac, pme_vfac.data(), qfac_version, recip,
+                              felec, self, vflag_global ? evgrid : nullptr, ev))
+    error->one(FLERR,"Cannot compute FFTs on the GPU");
+
+  empole += ev[0];
+  if (vflag_global) {
+    double vgrid[6];
+    pme_virial(evgrid,vgrid);
+    for (int m = 0; m < 6; m++) virpolar[m] -= ev[m+1] + vgrid[m];
+  }
+}
+
+/* ----------------------------------------------------------------------
+   polar_self = Ewald self-energy torque and virial terms, see polar_kspace()
+------------------------------------------------------------------------- */
+
+void PairAmoebaGPU::polar_self()
+{
+  if (!torque_gpu) PairAmoeba::polar_self();
+}
+
+/* ----------------------------------------------------------------------
    grid part of multipole_kspace()
    the GPU library can do it for a single MPI rank, if all electrostatic
    grids have the same Ewald coefficient and spline order (the default)
@@ -1608,6 +1738,71 @@ void PairAmoebaGPU::polar_grid_virial(double *vir)
   }
 
   PairAmoeba::polar_grid_virial(vir);
+}
+
+/* ----------------------------------------------------------------------
+   collect the torques of all terms on the GPU, if possible
+   the forces depend linearly on the torques, so it is sufficient to convert
+   the sum of all torques at the end of polar_kspace()
+   needs a single MPI rank and the same grid for multipoles and induced dipoles
+------------------------------------------------------------------------- */
+
+bool PairAmoebaGPU::torque_possible()
+{
+  if ((comm->nprocs == 1) && use_ewald && (poltyp == MUTUAL) &&
+      mpole_rspace_flag && mpole_kspace_flag && polar_rspace_flag && polar_kspace_flag &&
+      gpu_multipole_real_ready && gpu_udirect2b_ready && gpu_umutual2b_ready &&
+      gpu_polar_real_ready && (aeewald == apewald) && (aeewald >= 1.0e-6) &&
+      (m_kspace->order == p_kspace->order) && (m_kspace->nx == p_kspace->nx) &&
+      (m_kspace->ny == p_kspace->ny) && (m_kspace->nz == p_kspace->nz))
+    return find_owners();
+  return false;
+}
+
+/* ----------------------------------------------------------------------
+   called before the first term with torques
+------------------------------------------------------------------------- */
+
+void PairAmoebaGPU::torque_start()
+{
+  torque_gpu = amoeba_gpu_collect_torques(rpole_gpu);
+  if (torque_gpu)
+    amoeba_gpu_rotate_multipoles(torque_frame_version, torque_frame.data(), local_mpole.data(),
+                                 solver_owner.data());
+  else rpole_gpu = false;
+}
+
+/* ----------------------------------------------------------------------
+   the GPU library cannot continue: convert the torques collected so far on the host
+------------------------------------------------------------------------- */
+
+void PairAmoebaGPU::torque_stop()
+{
+  amoeba_gpu_collected_torques(&tq_pinned);
+  torque_to_force(tq_pinned, virmpole);
+  torque_gpu = false;
+  rpole_gpu = false;
+  amoeba_gpu_update_extra(amtype, amgroup, rpole);
+}
+
+/* ----------------------------------------------------------------------
+   the multipoles are also rotated on the GPU, if the torques are collected there
+------------------------------------------------------------------------- */
+
+void PairAmoebaGPU::rotate_multipoles()
+{
+  PairAmoeba::rotate_multipoles();
+  rpole_gpu = torque_possible();
+}
+
+/* ----------------------------------------------------------------------
+   compute atom forces from the torques in an array of the GPU library
+------------------------------------------------------------------------- */
+
+void PairAmoebaGPU::torque_to_force(void *tq_ptr, double *virial_comp)
+{
+  if (acc_float) compute_force_from_torque<float>((float *) tq_ptr, atom->f, virial_comp);
+  else compute_force_from_torque<double>((double *) tq_ptr, atom->f, virial_comp);
 }
 
 /* ----------------------------------------------------------------------

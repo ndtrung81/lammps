@@ -110,9 +110,10 @@ extern bool amoeba_gpu_compute_induce(const int *ngrid, const double *qfac, cons
                                       const double off2_polar, const double off2_precond,
                                       const bool precond, const bool guess, const double udiag,
                                       const double peek, const int maxiter, const double tolerance,
-                                      const double scale, const int *owner, const double *pol,
-                                      double **udir, double **udirp, double **uind, double **uinp,
-                                      int &iter, double &eps, double &epsold);
+                                      const double scale, const double felec, const int *owner,
+                                      const double *pol, const int start, double **udir,
+                                      double **udirp, double **uind, double **uinp, int &iter,
+                                      double &eps, double &epsold);
 extern bool amoeba_gpu_pme_mpole(const int *ngrid, const int order, const double *qfac,
                                  const double *vfac, const int version, const double recip[3][3],
                                  const double *frac, const int *igrid, double **fmp, double *ev,
@@ -120,6 +121,19 @@ extern bool amoeba_gpu_pme_mpole(const int *ngrid, const int order, const double
 extern bool amoeba_gpu_pme_uind(const int *ngrid, const int order, const double *qfac,
                                 const int version, const double recip[3][3], const double a[3][3],
                                 double **fphid, double **fphip, double **fphidp);
+extern bool amoeba_gpu_collect_torques(const bool on);
+extern void amoeba_gpu_collected_torques(void **tq_ptr);
+extern void amoeba_gpu_rotate_multipoles(const int version, const int *frame, const double *mpole,
+                                         const int *owner);
+extern void amoeba_gpu_update_extra(int *host_amtype, int *host_amgroup, double **host_rpole);
+extern bool amoeba_gpu_mpole_kspace(const int *ngrid, const int order, const double *qfac,
+                                    const int version, const double recip[3][3],
+                                    const double *frac, const int *igrid, const double *mat,
+                                    const double felec);
+extern bool amoeba_gpu_polar_kspace(const int *ngrid, const int order, const double *qfac,
+                                    const double *vfac, const int version,
+                                    const double recip[3][3], const double felec,
+                                    const double self, double *evgrid, double *ev);
 extern void amoeba_gpu_update_fieldp(void **fieldp_ptr);
 extern void amoeba_gpu_precompute_kspace(const int inum_full, const int bsorder,
                                          double ***host_thetai1, double ***host_thetai2,

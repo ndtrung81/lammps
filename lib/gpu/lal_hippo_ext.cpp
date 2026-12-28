@@ -305,7 +305,7 @@ bool hippo_gpu_polar_kspace(const int *ngrid, const int order, const double *qfa
                             const double felec, const double self, double *evgrid,
                             double *ev) {
   return HIPPOMF.compute_polar_kspace(pme_grid(ngrid,order,qfac,vfac,version,recip),
-                                      felec,self,evgrid,ev);
+                                      felec,self,evgrid,ev,1);
 }
 
 void hippo_gpu_update_fieldp(void **fieldp_ptr) {

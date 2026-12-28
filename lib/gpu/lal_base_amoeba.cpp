@@ -1823,9 +1823,8 @@ bool BaseAmoebaT::compute_mpole_kspace(const PMEGrid &g,
 // Reciprocal space part of the polar term, and forces from all torques
 // ---------------------------------------------------------------------------
 template <class numtyp, class acctyp>
-bool BaseAmoebaT::compute_polar_kspace(const PMEGrid &g,
-                                  const double felec, const double self, double *evgrid,
-                                  double *ev) {
+bool BaseAmoebaT::compute_polar_kspace(const PMEGrid &g, const double felec, const double self,
+                                       double *evgrid, double *ev, const int nset) {
   int ainum=ans->inum();
   if (!pme_setup(g.nx,g.ny,g.nz,_pme_fft)) return false;
 
@@ -1846,13 +1845,13 @@ bool BaseAmoebaT::compute_polar_kspace(const PMEGrid &g,
   numtyp a10=_tq_mat[203], a11=_tq_mat[204], a12=_tq_mat[205];
   numtyp a20=_tq_mat[206], a21=_tq_mat[207], a22=_tq_mat[208];
 
-  int nset=2;
+  int two=2;
   _pme_grid.zero(numel);
   k_pme_grid_uind.set_size(GX,BX);
   k_pme_grid_uind.run(&atom->extra, &_thetai1, &_thetai2,
                             &_thetai3, &_igrid, &_pme_grid,
                             &_bsorder, &ainum, &_nall, &nx, &ny, &nz,
-                            &a00, &a01, &a02, &a10, &a11, &a12, &a20, &a21, &a22, &nset);
+                            &a00, &a01, &a02, &a10, &a11, &a12, &a20, &a21, &a22, &two);
 
   if (!pme_solve(g,_pme_fft,_pme_qfac,_pme_vfac,false,true))
     return false;
@@ -1892,7 +1891,15 @@ bool BaseAmoebaT::compute_polar_kspace(const PMEGrid &g,
     k_pme_grid_mpole.run(&_tq_fmp, &_thetai1, &_thetai2, &_thetai3,
                                &_igrid, &_pme_grid, &_bsorder, &ainum,
                                &nx, &ny, &nz, &second);
-    if (!pme_solve(g,_pme_fft,_pme_qfac,_pme_vfac,true,false))
+    if (nset==2) {
+      // the multipoles with uinp are on the real part, and those with uind on the imaginary part
+      dipole=2;
+      second=1;
+      k_fmp.run(&atom->extra, &_tq_mat, &_tq_fmp, &ainum, &_nall, &dipole);
+      k_pme_grid_mpole.run(&_tq_fmp, &_thetai1, &_thetai2, &_thetai3, &_igrid, &_pme_grid,
+                           &_bsorder, &ainum, &nx, &ny, &nz, &second);
+    }
+    if (!pme_solve(g,_pme_fft,_pme_qfac,_pme_vfac,true,false,nset==2))
       return false;
     pme_sum_ev(g,evgrid);
   }
