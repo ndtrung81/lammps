@@ -27,7 +27,7 @@ namespace LAMMPS_AL {
 extern Device<PRECISION,ACC_PRECISION> global_device;
 
 template <class numtyp, class acctyp>
-BaseAmoebaT::BaseAmoeba() : _compiled(false), _max_bytes(0), short_nbor_polar_avail(false) {
+BaseAmoebaT::BaseAmoeba() : _compiled(false), _max_bytes(0), _short_off2(-1) {
   device=&global_device;
   ans=new Answer<numtyp,acctyp>();
   nbor=new Neighbor();
@@ -1384,6 +1384,23 @@ int BaseAmoebaT::add_onefive_neighbors() {
                   &_threads_per_atom);
 
   return GX;
+}
+
+// ---------------------------------------------------------------------------
+// Build the short neighbor list, unless the current one has the same cutoff
+// ---------------------------------------------------------------------------
+template <class numtyp, class acctyp>
+void BaseAmoebaT::build_short_nbor(numtyp off2) {
+  if (off2==_short_off2) return;
+  int ainum=ans->inum();
+  int nbor_pitch=nbor->nbor_pitch();
+  const int BX=block_size();
+  const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/(BX/_threads_per_atom)));
+  k_short_nbor.set_size(GX,BX);
+  k_short_nbor.run(&atom->x, &nbor->dev_nbor, &_nbor_data->begin(),
+                   &dev_short_nbor, &off2, &ainum, &nbor_pitch,
+                   &_threads_per_atom);
+  _short_off2=off2;
 }
 
 // ---------------------------------------------------------------------------

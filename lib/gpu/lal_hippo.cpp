@@ -187,7 +187,7 @@ void HippoT::clear() {
   sp_polar.clear();
   sp_nonpolar.clear();
 
-  _short_off2=(numtyp)-1;
+  this->_short_off2=(numtyp)-1;
 
   this->clear_atomic();
 }
@@ -242,7 +242,7 @@ void HippoT::compute_repulsion(const int /*ago*/, const int inum_full,
 
   // this is the first kernel in a time step
 
-  _short_off2=(numtyp)-1;
+  this->_short_off2=(numtyp)-1;
 
   this->_off2_repulse = off2_repulse;
   _cut2 = cut2;
@@ -254,23 +254,6 @@ void HippoT::compute_repulsion(const int /*ago*/, const int inum_full,
   _c5 = c5;
   repulsion(this->_eflag,this->_vflag);
   this->finish_torques();
-}
-
-// ---------------------------------------------------------------------------
-// Build the short neighbor list, unless the current one has the same cutoff
-// ---------------------------------------------------------------------------
-template <class numtyp, class acctyp>
-void HippoT::build_short_nbor(numtyp off2) {
-  if (off2==_short_off2) return;
-  int ainum=this->ans->inum();
-  int nbor_pitch=this->nbor->nbor_pitch();
-  const int BX=this->block_size();
-  const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/(BX/this->_threads_per_atom)));
-  this->k_short_nbor.set_size(GX,BX);
-  this->k_short_nbor.run(&this->atom->x, &this->nbor->dev_nbor, &this->_nbor_data->begin(),
-                         &this->dev_short_nbor, &off2, &ainum, &nbor_pitch,
-                         &this->_threads_per_atom);
-  _short_off2=off2;
 }
 
 // ---------------------------------------------------------------------------
@@ -291,7 +274,7 @@ int HippoT::repulsion(const int eflag, const int vflag) {
                                (BX/this->_threads_per_atom)));
   this->time_pair.start();
 
-  build_short_nbor(this->_off2_repulse);
+  this->build_short_nbor(this->_off2_repulse);
 
   k_repulsion.set_size(GX,BX);
   k_repulsion.run(&this->atom->x, &this->atom->extra,
@@ -349,7 +332,7 @@ int HippoT::dispersion_real(const int eflag, const int vflag) {
                                (BX/this->_threads_per_atom)));
   this->time_pair.start();
 
-  build_short_nbor(this->_off2_disp);
+  this->build_short_nbor(this->_off2_disp);
 
   k_dispersion.set_size(GX,BX);
   k_dispersion.run(&this->atom->x, &this->atom->extra,
@@ -384,7 +367,7 @@ void HippoT::compute_charge_transfer(const double felec, const double off, const
   const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/(BX/this->_threads_per_atom)));
   this->time_pair.start();
 
-  build_short_nbor(qoff2);
+  this->build_short_nbor(qoff2);
 
   k_charge_transfer.set_size(GX,BX);
   k_charge_transfer.run(&this->atom->x, &this->atom->extra,
@@ -416,7 +399,7 @@ int HippoT::multipole_real(const int eflag, const int vflag) {
                                (BX/this->_threads_per_atom)));
   this->time_pair.start();
 
-  build_short_nbor(this->_off2_mpole);
+  this->build_short_nbor(this->_off2_mpole);
 
   this->k_multipole.set_size(GX,BX);
   this->k_multipole.run(&this->atom->x, &this->atom->extra,
@@ -450,7 +433,7 @@ int HippoT::udirect2b(const int /*eflag*/, const int /*vflag*/) {
                                (BX/this->_threads_per_atom)));
   this->time_pair.start();
 
-  build_short_nbor(this->_off2_polar);
+  this->build_short_nbor(this->_off2_polar);
 
   this->k_udirect2b.set_size(GX,BX);
   this->k_udirect2b.run(&this->atom->x, &this->atom->extra,
@@ -483,7 +466,7 @@ int HippoT::umutual2b(const int /*eflag*/, const int /*vflag*/) {
                                (BX/this->_threads_per_atom)));
   this->time_pair.start();
 
-  build_short_nbor(this->_off2_polar);
+  this->build_short_nbor(this->_off2_polar);
 
   this->k_umutual2b.set_size(GX,BX);
   this->k_umutual2b.run(&this->atom->x, &this->atom->extra,
@@ -508,7 +491,7 @@ bool HippoT::solver_pairs(const typename BaseAmoeba<numtyp,acctyp>::SolverParams
   const int BX=this->block_size();
   const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/(BX/this->_threads_per_atom)));
 
-  build_short_nbor(this->_off2_polar);
+  this->build_short_nbor(this->_off2_polar);
 
   this->k_pair_factors.set_size(GX,BX);
   for (int precond=0; precond<(p.precond ? 2 : 1); precond++) {
@@ -546,7 +529,7 @@ int HippoT::polar_real(const int eflag, const int vflag) {
 
   this->time_pair.start();
 
-  build_short_nbor(this->_off2_polar);
+  this->build_short_nbor(this->_off2_polar);
 
   this->k_polar.set_size(GX,BX);
   this->k_polar.run(&this->atom->x, &this->atom->extra,
@@ -561,7 +544,7 @@ int HippoT::polar_real(const int eflag, const int vflag) {
 
   // The atoms move before the next use of the short neighbor list
 
-  _short_off2=(numtyp)-1;
+  this->_short_off2=(numtyp)-1;
 
   return GX;
 }

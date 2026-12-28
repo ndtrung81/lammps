@@ -497,7 +497,7 @@ class BaseAmoeba {
   double _max_bytes, _max_an_bytes, _maxspecial, _maxspecial15, _max_nbors;
   double _gpu_overhead, _driver_overhead;
   int _timestep;
-  bool short_nbor_polar_avail;
+  numtyp _short_off2;         ///< cutoff of dev_short_nbor, negative if out of date
   bool _solver_lists_avail;   ///< false after the neighbor lists have changed
   UCL_D_Vec<int> *_nbor_data;
 
@@ -517,6 +517,9 @@ class BaseAmoeba {
   virtual int umutual2b(const int eflag, const int vflag) = 0;
   /// Allocate or resize the arrays for the B-spline coefficients
   void alloc_splines(const int inum_full, const int bsorder);
+
+  /// Build the short neighbor list, unless the current one has the same cutoff
+  void build_short_nbor(numtyp off2);
 
   // building blocks of the compute_pme functions
   bool pme_setup(const int nx, const int ny, const int nz, FFT3d &fft);

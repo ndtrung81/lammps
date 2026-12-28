@@ -277,14 +277,11 @@ int AmoebaT::multipole_real(const int eflag, const int vflag) {
                                (BX/this->_threads_per_atom)));
   this->time_pair.start();
 
-  // Build the short neighbor list for the cutoff off2_mpole,
-  //   at this point mpole is the first kernel in a time step for AMOEBA
+  // mpole is the first kernel in a time step that uses the short neighbor list,
+  //   the following terms use the same list, if they have the same cutoff
 
-  this->k_short_nbor.set_size(GX,BX);
-  this->k_short_nbor.run(&this->atom->x, &this->nbor->dev_nbor,
-                         &this->_nbor_data->begin(),
-                         &this->dev_short_nbor, &this->_off2_mpole, &ainum,
-                         &nbor_pitch, &this->_threads_per_atom);
+  this->_short_off2=(numtyp)-1;
+  this->build_short_nbor(this->_off2_mpole);
 
   this->k_multipole.set_size(GX,BX);
   this->k_multipole.run(&this->atom->x, &this->atom->extra,
@@ -318,17 +315,7 @@ int AmoebaT::udirect2b(const int /*eflag*/, const int /*vflag*/) {
                                (BX/this->_threads_per_atom)));
   this->time_pair.start();
 
-  // Build the short neighbor list for the cutoff _off2_polar, if not done yet
-  //   this is the first kernel in a time step where _off2_polar is used
-
-  if (!this->short_nbor_polar_avail) {
-    this->k_short_nbor.set_size(GX,BX);
-    this->k_short_nbor.run(&this->atom->x, &this->nbor->dev_nbor,
-                           &this->_nbor_data->begin(),
-                           &this->dev_short_nbor, &this->_off2_polar, &ainum,
-                           &nbor_pitch, &this->_threads_per_atom);
-    this->short_nbor_polar_avail = true;
-  }
+  this->build_short_nbor(this->_off2_polar);
 
   this->k_udirect2b.set_size(GX,BX);
   this->k_udirect2b.run(&this->atom->x, &this->atom->extra, &coeff_amtype, &sp_amoeba,
@@ -360,15 +347,7 @@ int AmoebaT::umutual2b(const int /*eflag*/, const int /*vflag*/) {
                                (BX/this->_threads_per_atom)));
   this->time_pair.start();
 
-  // Build the short neighbor list if not done yet
-  if (!this->short_nbor_polar_avail) {
-    this->k_short_nbor.set_size(GX,BX);
-    this->k_short_nbor.run(&this->atom->x, &this->nbor->dev_nbor,
-                           &this->_nbor_data->begin(), &this->dev_short_nbor,
-                           &this->_off2_polar, &ainum, &nbor_pitch,
-                           &this->_threads_per_atom);
-    this->short_nbor_polar_avail = true;
-  }
+  this->build_short_nbor(this->_off2_polar);
 
   this->k_umutual2b.set_size(GX,BX);
   this->k_umutual2b.run(&this->atom->x, &this->atom->extra, &coeff_amtype, &sp_amoeba,
@@ -392,14 +371,7 @@ bool AmoebaT::solver_pairs(const typename BaseAmoeba<numtyp,acctyp>::SolverParam
   const int BX=this->block_size();
   const int GX=static_cast<int>(ceil(static_cast<double>(ainum)/(BX/this->_threads_per_atom)));
 
-  if (!this->short_nbor_polar_avail) {
-    this->k_short_nbor.set_size(GX,BX);
-    this->k_short_nbor.run(&this->atom->x, &this->nbor->dev_nbor,
-                           &this->_nbor_data->begin(),
-                           &this->dev_short_nbor, &this->_off2_polar, &ainum,
-                           &nbor_pitch, &this->_threads_per_atom);
-    this->short_nbor_polar_avail = true;
-  }
+  this->build_short_nbor(this->_off2_polar);
 
   this->k_pair_factors.set_size(GX,BX);
   for (int precond=0; precond<(p.precond ? 2 : 1); precond++) {
@@ -437,15 +409,7 @@ int AmoebaT::polar_real(const int eflag, const int vflag) {
 
   this->time_pair.start();
 
-  // Build the short neighbor list if not done yet
-  if (!this->short_nbor_polar_avail) {
-    this->k_short_nbor.set_size(GX,BX);
-    this->k_short_nbor.run(&this->atom->x, &this->nbor->dev_nbor,
-                          &this->_nbor_data->begin(),
-                          &this->dev_short_nbor, &this->_off2_polar, &ainum,
-                          &nbor_pitch, &this->_threads_per_atom);
-    this->short_nbor_polar_avail = true;
-  }
+  this->build_short_nbor(this->_off2_polar);
 
   this->k_polar.set_size(GX,BX);
   this->k_polar.run(&this->atom->x, &this->atom->extra, &coeff_amtype, &sp_amoeba,
@@ -460,7 +424,7 @@ int AmoebaT::polar_real(const int eflag, const int vflag) {
   // Signal that short nbor list is not avail for the next time step
   //   do it here because polar_real() is the last kernel in a time step at this point
 
-  this->short_nbor_polar_avail = false;
+  this->_short_off2=(numtyp)-1;
 
   return GX;
 }

@@ -129,9 +129,7 @@ class Hippo : public BaseAmoeba<numtyp, acctyp> {
 
  protected:
   bool _allocated;
-  numtyp _short_off2;                 ///< cutoff of dev_short_nbor, negative if out of date
 
-  void build_short_nbor(numtyp off2);
   int repulsion(const int eflag, const int vflag);
   int dispersion_real(const int eflag, const int vflag);
   int multipole_real(const int eflag, const int vflag);
