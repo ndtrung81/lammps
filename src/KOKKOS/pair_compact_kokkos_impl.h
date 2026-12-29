@@ -253,8 +253,8 @@ struct alignas(16) PairClusterHeader {
   int pad;
 };
 
-// ATOM: per-atom energy/virial (compiled out otherwise, saves registers)
-template <class DeviceType, class Physics, bool EV, bool UNICUT, bool ATOM>
+// ENG: energies, ATOM: per-atom energy/virial (compiled out otherwise, saves registers)
+template <class DeviceType, class Physics, bool EV, bool UNICUT, bool ATOM, bool ENG>
 struct PairClusterForceFunctor {
   typedef DeviceType device_type;
   typedef Kokkos::TeamPolicy<DeviceType, Kokkos::IndexType<int>> policy_type;
@@ -362,7 +362,7 @@ struct PairClusterForceFunctor {
               fy = static_cast<KK_ACC_FLOAT>(dely * fpair);
               fz = static_cast<KK_ACC_FLOAT>(delz * fpair);
               if (EV) {
-                if (eflag_global || eflag_atom) {
+                if (ENG && (eflag_global || eflag_atom)) {
                   KK_FLOAT evdwl = 0, ecoul = 0;
                   physics.energy(rsq, itype, jtype, qiqj, sb, evdwl, ecoul);
                   ev_vdwl += static_cast<KK_ACC_FLOAT>(evdwl);
@@ -370,9 +370,9 @@ struct PairClusterForceFunctor {
                   if (ATOM) ep = static_cast<KK_ACC_FLOAT>(0.5 * (evdwl + ecoul));
                 }
                 if (vflag_global || vflag_atom) {
-                  const KK_FLOAT v[6] = {delx * delx * fpair, dely * dely * fpair,
-                                         delz * delz * fpair, delx * dely * fpair,
-                                         delx * delz * fpair, dely * delz * fpair};
+                  const KK_FLOAT px = delx * fpair, py = dely * fpair, pz = delz * fpair;
+                  const KK_FLOAT v[6] = {delx * px, dely * py, delz * pz,
+                                         delx * py, delx * pz, dely * pz};
                   for (int k = 0; k < 6; k++) {
                     ev_v[k] += static_cast<KK_ACC_FLOAT>(v[k]);
                     if (ATOM) vp[k] = static_cast<KK_ACC_FLOAT>(0.5 * v[k]);
@@ -438,7 +438,7 @@ struct PairClusterForceFunctor {
         }
         if (eflag_global || vflag_global) {
           double acc[8] = {ev_vdwl, ev_coul, ev_v[0], ev_v[1], ev_v[2], ev_v[3], ev_v[4], ev_v[5]};
-          for (int k = 0; k < 8; k++) {
+          for (int k = ENG ? 0 : 2; k < 8; k++) {
             for (int o = 16; o > 0; o >>= 1) acc[k] += __shfl_xor_sync(FULLMASK, acc[k], o);
             if (lane == 0) Kokkos::atomic_add(&d_ev(k), acc[k]);
           }
@@ -760,18 +760,24 @@ void PairCompactKokkos<DeviceType>::launch_cluster(LAMMPS *lmp, const Physics &p
   // 37.5 -> 38.9 ns/day.  The force-only and per-atom variants keep the
   // registers the compiler picks.
   const bool atom = EV && ev && (ev->eflag_atom || ev->vflag_atom);
+  // constant-pressure runs need the virial on every step, but energies only
+  // on output steps
+  const bool eng = ev && ev->eflag_global;
   auto go = [&](auto unicut_c) {
     constexpr bool U = decltype(unicut_c)::value;
     if constexpr (!EV) {
-      this->template launch_cluster_kernel<Physics, false, U, false, 0>(lmp, physics, ev, cmax,
-                                                                       space, async);
+      this->template launch_cluster_kernel<Physics, false, U, false, false, 0>(
+          lmp, physics, ev, cmax, space, async);
     } else {
       if (atom)
-        this->template launch_cluster_kernel<Physics, true, U, true, 0>(lmp, physics, ev, cmax,
-                                                                       space, async);
+        this->template launch_cluster_kernel<Physics, true, U, true, true, 0>(
+            lmp, physics, ev, cmax, space, async);
+      else if (eng)
+        this->template launch_cluster_kernel<Physics, true, U, false, true, 8>(
+            lmp, physics, ev, cmax, space, async);
       else
-        this->template launch_cluster_kernel<Physics, true, U, false, 8>(lmp, physics, ev, cmax,
-                                                                        space, async);
+        this->template launch_cluster_kernel<Physics, true, U, false, false, 8>(
+            lmp, physics, ev, cmax, space, async);
     }
   };
   if (unicut)
@@ -781,7 +787,7 @@ void PairCompactKokkos<DeviceType>::launch_cluster(LAMMPS *lmp, const Physics &p
 }
 
 template <class DeviceType>
-template <class Physics, bool EV, bool UNICUT, bool ATOM, int LB>
+template <class Physics, bool EV, bool UNICUT, bool ATOM, bool ENG, int LB>
 void PairCompactKokkos<DeviceType>::launch_cluster_kernel(LAMMPS *lmp, const Physics &physics,
                                                           PairCompactEV<DeviceType> *ev,
                                                           double cutsq_max,
@@ -791,7 +797,7 @@ void PairCompactKokkos<DeviceType>::launch_cluster_kernel(LAMMPS *lmp, const Phy
 #if defined(KOKKOS_ENABLE_CUDA)
   if constexpr (std::is_same_v<typename DeviceType::execution_space, Kokkos::Cuda>) {
     NeighClusterKokkos<DeviceType> &cl = *cluster;
-    using FunctorT = PairClusterForceFunctor<DeviceType, Physics, EV, UNICUT, ATOM>;
+    using FunctorT = PairClusterForceFunctor<DeviceType, Physics, EV, UNICUT, ATOM, ENG>;
     using PolicyT = std::conditional_t<
         (LB > 0),
         Kokkos::TeamPolicy<DeviceType, Kokkos::IndexType<int>,
@@ -877,8 +883,9 @@ void PairCompactKokkos<DeviceType>::launch_cluster_kernel(LAMMPS *lmp, const Phy
         per_sm_ev = (fit > 0) ? MIN(fit, 6) : 6;
         cudaGetLastError();    // clear a failed query or attribute call
         if (lmp->comm->me == 0)
-          utils::logmesg(lmp, "Cluster pair kernel with {}energy/virial: {} teams per SM "
+          utils::logmesg(lmp, "Cluster pair kernel with {}{}: {} teams per SM "
                          "({} fit), shared memory carveout {}\n", ATOM ? "per-atom " : "",
+                         ENG ? "energy/virial" : "virial",
                          per_sm_ev, fit, carveout < 0 ? std::string("default")
                                                        : std::to_string(carveout) + "%");
       }

@@ -37,6 +37,12 @@ class PairLJCharmmCoulLongKokkos : public PairLJCharmmCoulLong {
   enum {COUL_FLAG=1};
   typedef DeviceType device_type;
   typedef ArrayTypes<DeviceType> AT;
+  // LJ coefficients of the compacted and cluster kernels: lj1 = 12 lj3 and
+  // lj2 = 6 lj4, so one 8-byte load (single precision) per pair gives the
+  // force.  Public because CUDA requires it for types used in kernels.
+  struct alignas(2 * sizeof(KK_FLOAT)) LJ34 {
+    KK_FLOAT lj3, lj4;
+  };
   PairLJCharmmCoulLongKokkos(class LAMMPS *);
   ~PairLJCharmmCoulLongKokkos() override;
 
@@ -118,6 +124,8 @@ class PairLJCharmmCoulLongKokkos : public PairLJCharmmCoulLong {
 
   // 'package kokkos pair/compact on': compacted force kernel on force-only steps
   PairCompactKokkos<DeviceType> compact;
+  Kokkos::DualView<LJ34 **, Kokkos::LayoutRight, DeviceType> k_lj34;
+  LJ34 m_lj34[MAX_TYPES_STACKPARAMS+1][MAX_TYPES_STACKPARAMS+1];
   void compute_compact(int, int);
 
   void allocate() override;

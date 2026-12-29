@@ -326,6 +326,7 @@ void PairLJCharmmCoulLongKokkos<DeviceType>::allocate()
 
   k_params = Kokkos::DualView<params_lj_coul**,Kokkos::LayoutRight,DeviceType>("PairLJCharmmCoulLong::params",n+1,n+1);
   params = k_params.template view<DeviceType>();
+  k_lj34 = decltype(k_lj34)("PairLJCharmmCoulLong::lj34",n+1,n+1);
 }
 
 template<class DeviceType>
@@ -501,8 +502,13 @@ double PairLJCharmmCoulLongKokkos<DeviceType>::init_one(int i, int j)
   }
 
   k_cutsq.view_host()(i,j) = k_cutsq.view_host()(j,i) = cutone*cutone;
+  const LJ34 c = {static_cast<KK_FLOAT>(lj3[i][j]), static_cast<KK_FLOAT>(lj4[i][j])};
+  k_lj34.view_host()(i,j) = k_lj34.view_host()(j,i) = c;
+  if (i<MAX_TYPES_STACKPARAMS+1 && j<MAX_TYPES_STACKPARAMS+1) m_lj34[i][j] = m_lj34[j][i] = c;
+
   k_cutsq.modify_host();
   k_params.modify_host();
+  k_lj34.modify_host();
 
   return cutone;
 }
@@ -515,10 +521,14 @@ namespace {
 template <class DeviceType, bool STACKPARAMS> struct LJCharmmCoulLongCompact {
   using params_view = typename Kokkos::DualView<params_lj_coul **, Kokkos::LayoutRight,
                                                  DeviceType>::t_dev_const_um;
+  using LJ34 = typename PairLJCharmmCoulLongKokkos<DeviceType>::LJ34;
+  using lj34_view = typename Kokkos::DualView<LJ34 **, Kokkos::LayoutRight,
+                                               DeviceType>::t_dev_const_um;
   using cutsq_view = typename ArrayTypes<DeviceType>::t_kkfloat_2d;
   PairCompactTable<params_lj_coul, params_view, STACKPARAMS> params;
   PairCompactTable<KK_FLOAT, cutsq_view, STACKPARAMS> m_cutsq;
-  KK_FLOAT cut_ljsq, cut_lj_innersq, denom_lj_inv;
+  PairCompactTable<LJ34, lj34_view, STACKPARAMS> lj34;
+  KK_FLOAT cut_ljsq, cut_coulsq, cut_lj_innersq, denom_lj_inv;
   KK_FLOAT special_lj[4], special_coul[4];
   CoulLongRealKokkos coul;
 
@@ -531,26 +541,25 @@ template <class DeviceType, bool STACKPARAMS> struct LJCharmmCoulLongCompact {
   KK_FLOAT fpair(const KK_FLOAT rsq, const int itype, const int jtype, const KK_FLOAT qiqj,
                  const int sb) const
   {
-    const params_lj_coul p = params(itype, jtype);
+    // no branches: neighboring lanes are on both sides of the inner cutoff in
+    // most tiles.  With rsw = max(rsq, inner) the switching factors are 1 and
+    // 0 inside the inner cutoff, and drsq = 0 makes both 0 beyond the cutoff.
+    const LJ34 c = lj34(itype, jtype);
     const KK_FLOAT rinv = Kokkos::rsqrt(rsq);
     const KK_FLOAT r2inv = rinv * rinv;
-    KK_FLOAT fpair = static_cast<KK_FLOAT>(0.0);
-    if (rsq < p.cut_ljsq) {
-      const KK_FLOAT r6inv = r2inv * r2inv * r2inv;
-      KK_FLOAT forcelj = r6inv * (p.lj1 * r6inv - p.lj2);
-      if (rsq > cut_lj_innersq) {
-        const KK_FLOAT drsq = cut_ljsq - rsq;
-        const KK_FLOAT switch1 = drsq * drsq *
-            (cut_ljsq + static_cast<KK_FLOAT>(2.0) * rsq -
-             static_cast<KK_FLOAT>(3.0) * cut_lj_innersq) * denom_lj_inv;
-        const KK_FLOAT switch2 =
-            static_cast<KK_FLOAT>(12.0) * rsq * drsq * (rsq - cut_lj_innersq) * denom_lj_inv;
-        const KK_FLOAT englj = r6inv * (p.lj3 * r6inv - p.lj4);
-        forcelj = forcelj * switch1 + englj * switch2;
-      }
-      fpair += special_lj[sb] * forcelj * r2inv;
-    }
-    if (rsq < p.cut_coulsq) fpair += coul.fpair(rsq, rinv, r2inv, qiqj, special_coul[sb]);
+    const KK_FLOAT r6inv = r2inv * r2inv * r2inv;
+    const KK_FLOAT rsw = Kokkos::fmax(rsq, cut_lj_innersq);
+    const KK_FLOAT drsq = Kokkos::fmax(cut_ljsq - rsw, static_cast<KK_FLOAT>(0.0));
+    const KK_FLOAT dfac = drsq * denom_lj_inv;
+    const KK_FLOAT dinner = rsw - cut_lj_innersq;
+    const KK_FLOAT switch1 = drsq * dfac * (drsq + static_cast<KK_FLOAT>(3.0) * dinner);
+    const KK_FLOAT switch2 = static_cast<KK_FLOAT>(12.0) * rsw * dfac * dinner;
+    const KK_FLOAT rep = c.lj3 * r6inv;
+    const KK_FLOAT forcelj = r6inv *
+        ((static_cast<KK_FLOAT>(12.0) * rep - static_cast<KK_FLOAT>(6.0) * c.lj4) * switch1 +
+         (rep - c.lj4) * switch2);
+    KK_FLOAT fpair = special_lj[sb] * forcelj * r2inv;
+    if (rsq < cut_coulsq) fpair += coul.fpair(rsq, rinv, r2inv, qiqj, special_coul[sb]);
     return fpair;
   }
 
@@ -621,6 +630,7 @@ void PairLJCharmmCoulLongKokkos<DeviceType>::compute_compact(int eflag_in, int v
   else atomKK->modified(execution_space,F_MASK);
   k_cutsq.template sync<DeviceType>();
   k_params.template sync<DeviceType>();
+  k_lj34.template sync<DeviceType>();
 
   const int ntypes = atom->ntypes;
 
@@ -628,6 +638,8 @@ void PairLJCharmmCoulLongKokkos<DeviceType>::compute_compact(int eflag_in, int v
   compact.template compute<LJCharmmCoulLongCompact>(lmp, klist, [&](auto &c) {
     c.params.set(m_params, params, ntypes);
     c.m_cutsq.set(m_cutsq, d_cutsq, ntypes);
+    c.lj34.set(m_lj34, k_lj34.template view<DeviceType>(), ntypes);
+    c.cut_coulsq = static_cast<KK_FLOAT>(cut_coulsq);
     c.cut_ljsq = static_cast<KK_FLOAT>(cut_ljsq);
     c.cut_lj_innersq = static_cast<KK_FLOAT>(cut_lj_innersq);
     c.denom_lj_inv = static_cast<KK_FLOAT>(1.0 / denom_lj);
