@@ -105,6 +105,10 @@ FixShakeKokkos<DeviceType>::FixShakeKokkos(LAMMPS *lmp, int narg, char **arg) :
   d_count = typename AT::t_int_scalar("fix_shake:count");
   h_count = Kokkos::create_mirror_view(d_count);
 
+  h_ev = decltype(h_ev)("fix_shake:ev");
+  d_post_error_flag = decltype(d_post_error_flag)("fix_shake:post_error_flag");
+  defer_results_flag = 1;
+
   memory->destroy(shake_flag_tmp);
   memory->destroy(shake_atom_tmp);
   memory->destroy(shake_type_tmp);
@@ -686,10 +690,6 @@ void FixShakeKokkos<DeviceType>::post_force(int vflag)
     ndup_vatom        = Kokkos::Experimental::create_scatter_view<Kokkos::Experimental::ScatterSum, Kokkos::Experimental::ScatterNonDuplicated>(d_vatom);
   }
 
-  Kokkos::deep_copy(d_error_flag,0);
-
-  EV_FLOAT ev;
-
   // update just in case tolerance was changed
   tolerance_kk = static_cast<KK_FLOAT>(tolerance);
 
@@ -702,24 +702,17 @@ void FixShakeKokkos<DeviceType>::post_force(int vflag)
 
   if (neighflag == HALF) {
    if (evflag)
-      Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagFixShakePostForce<HALF,1> >(0,nlist),*this,ev);
+      Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagFixShakePostForce<HALF,1> >(0,nlist),*this,h_ev);
     else
       Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagFixShakePostForce<HALF,0> >(0,nlist),*this);
   } else {
     if (evflag)
-      Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagFixShakePostForce<HALFTHREAD,1> >(0,nlist),*this,ev);
+      Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagFixShakePostForce<HALFTHREAD,1> >(0,nlist),*this,h_ev);
     else
       Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagFixShakePostForce<HALFTHREAD,0> >(0,nlist),*this);
   }
 
   copymode = 0;
-
-  Kokkos::deep_copy(h_error_flag,d_error_flag);
-
-  if (h_error_flag() == 2)
-    error->warning(FLERR,"Shake determinant < 0.0");
-  else if (h_error_flag() == 3)
-    error->one(FLERR,"Shake determinant = 0.0");
 
   // store vflag for coordinate_constraints_end_of_step()
 
@@ -734,13 +727,14 @@ void FixShakeKokkos<DeviceType>::post_force(int vflag)
 
   atomKK->modified(execution_space,F_MASK);
 
-  if (vflag_global) {
-    virial[0] += static_cast<double>(ev.v[0]);
-    virial[1] += static_cast<double>(ev.v[1]);
-    virial[2] += static_cast<double>(ev.v[2]);
-    virial[3] += static_cast<double>(ev.v[3]);
-    virial[4] += static_cast<double>(ev.v[4]);
-    virial[5] += static_cast<double>(ev.v[5]);
+  // add the global virial and check for errors now, or when verlet/kk
+  // collects the results of all styles
+
+  if (lmp->kokkos->defer_results && (execution_space == Device) && !eflag_atom && !vflag_atom) {
+    lmp->kokkos->deferred_results.emplace_back([this]() { add_results(); });
+  } else {
+    DeviceType().fence();
+    add_results();
   }
 
   if (vflag_atom) {
@@ -753,6 +747,33 @@ void FixShakeKokkos<DeviceType>::post_force(int vflag)
   if (need_dup) {
     dup_f = {};
     dup_vatom = {};
+  }
+}
+
+/* ----------------------------------------------------------------------
+   check for errors in the last post_force() and add its global virial
+   the kernel must have completed
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+void FixShakeKokkos<DeviceType>::add_results()
+{
+  const int error_flag = d_post_error_flag();
+  d_post_error_flag() = 0;
+
+  if (error_flag == 2)
+    error->warning(FLERR,"Shake determinant < 0.0");
+  else if (error_flag == 3)
+    error->one(FLERR,"Shake determinant = 0.0");
+
+  if (evflag && vflag_global) {
+    const EV_FLOAT &ev = h_ev();
+    virial[0] += static_cast<double>(ev.v[0]);
+    virial[1] += static_cast<double>(ev.v[1]);
+    virial[2] += static_cast<double>(ev.v[2]);
+    virial[3] += static_cast<double>(ev.v[3]);
+    virial[4] += static_cast<double>(ev.v[4]);
+    virial[5] += static_cast<double>(ev.v[5]);
   }
 }
 
@@ -961,7 +982,7 @@ void FixShakeKokkos<DeviceType>::shake(int ilist, EV_FLOAT& ev) const
   KK_FLOAT determ = b*b - static_cast<KK_FLOAT>(4.0)*a*c;
   if (determ < 0) {
     //error->warning(FLERR,"Shake determinant < 0.0",0);
-    d_error_flag() = 2;
+    d_post_error_flag() = 2;
     determ = 0;
   }
 
@@ -1090,7 +1111,7 @@ void FixShakeKokkos<DeviceType>::shake3(int ilist, EV_FLOAT& ev) const
   // inverse of matrix
 
   KK_FLOAT determ = a11*a22 - a12*a21;
-  if (determ == static_cast<KK_FLOAT>(0.0)) d_error_flag() = 3;
+  if (determ == static_cast<KK_FLOAT>(0.0)) d_post_error_flag() = 3;
   //error->one(FLERR,"Shake determinant = 0.0");
   KK_FLOAT determinv = static_cast<KK_FLOAT>(1.0)/determ;
 
@@ -1296,7 +1317,7 @@ void FixShakeKokkos<DeviceType>::shake4(int ilist, EV_FLOAT& ev) const
 
   KK_FLOAT determ = a11*a22*a33 + a12*a23*a31 + a13*a21*a32 -
     a11*a23*a32 - a12*a21*a33 - a13*a22*a31;
-  if (determ == static_cast<KK_FLOAT>(0.0)) d_error_flag() = 3;
+  if (determ == static_cast<KK_FLOAT>(0.0)) d_post_error_flag() = 3;
   //error->one(FLERR,"Shake determinant = 0.0");
   KK_FLOAT determinv = static_cast<KK_FLOAT>(1.0)/determ;
 
@@ -1548,7 +1569,7 @@ void FixShakeKokkos<DeviceType>::shake3angle(int ilist, EV_FLOAT& ev) const
 
   KK_FLOAT determ = a11*a22*a33 + a12*a23*a31 + a13*a21*a32 -
     a11*a23*a32 - a12*a21*a33 - a13*a22*a31;
-  if (determ == static_cast<KK_FLOAT>(0.0)) d_error_flag() = 3;
+  if (determ == static_cast<KK_FLOAT>(0.0)) d_post_error_flag() = 3;
   //error->one(FLERR,"Shake determinant = 0.0");
   KK_FLOAT determinv = static_cast<KK_FLOAT>(1.0)/determ;
 

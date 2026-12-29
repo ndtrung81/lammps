@@ -324,6 +324,11 @@ void VerletKokkos::run(int n)
 
   lmp->kokkos->auto_sync = 0;
 
+  // left over if an error ended the previous run early
+
+  lmp->kokkos->defer_results = 0;
+  lmp->kokkos->deferred_results.clear();
+
   fuse_integrate = 0;
   fuse_force_clear = 0;
 
@@ -507,6 +512,11 @@ void VerletKokkos::run(int n)
       }
     }
 
+    // from here on styles may leave their global energies, virials, and error
+    // flags to be collected after the last force kernel of the step
+
+    lmp->kokkos->defer_results = (lmp->kokkos->ngpus > 0) && !execute_on_host;
+
     if (atomKK->molecular) {
       if (force->bond) {
         int prev_auto_sync = lmp->kokkos->auto_sync;
@@ -588,9 +598,10 @@ void VerletKokkos::run(int n)
     }
 
     // reverse communication of forces
+    // with one MPI rank the swaps are only kernels, which run in order
 
     if (force->newton) {
-      Kokkos::fence();
+      if (execute_on_host || (comm->nprocs > 1)) Kokkos::fence();
       comm->reverse_comm();
       timer->stamp(Timer::COMM);
     }
@@ -598,6 +609,8 @@ void VerletKokkos::run(int n)
     // force modifications, final time integration, diagnostics
 
     if (modify->has_fixes(FixConst::POST_FORCE_ANY)) modify->post_force(vflag);
+
+    lmp->kokkos->collect_results();
 
     if (fuse_integrate) modify->fused_integrate(vflag);
     else modify->final_integrate();

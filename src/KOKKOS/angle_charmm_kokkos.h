@@ -79,6 +79,9 @@ class AngleCharmmKokkos : public AngleCharmm {
   int nlocal,newton_bond;
   int eflag,vflag;
 
+  Kokkos::View<EV_FLOAT,LMPPinnedHostType> h_ev;    // global energy and virial, written by the kernel
+  void add_results();
+
   DAT::tdual_kkfloat_1d k_k;
   DAT::tdual_kkfloat_1d k_theta0;
   DAT::tdual_kkfloat_1d k_k_ub;

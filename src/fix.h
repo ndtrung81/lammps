@@ -136,6 +136,8 @@ class Fix : protected Pointers {
   int exchange_comm_device;    // 1 if exchange comm on Device
   int fuse_integrate_flag;     // 1 if can fuse initial integrate with final integrate
   int sort_device;             // 1 if sort on Device
+  int defer_results_flag;      // 1 if pre_reverse() and post_force() do not need the global
+                               // energies and virials of the force styles (KOKKOS)
   ExecutionSpace execution_space;
   uint64_t datamask_read, datamask_modify;
 

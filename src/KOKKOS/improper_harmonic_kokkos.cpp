@@ -22,6 +22,7 @@
 #include "comm.h"
 #include "neighbor_kokkos.h"
 #include "force.h"
+#include "kokkos.h"
 #include "memory_kokkos.h"
 #include "error.h"
 #include "atom_masks.h"
@@ -43,9 +44,9 @@ ImproperHarmonicKokkos<DeviceType>::ImproperHarmonicKokkos(LAMMPS *lmp) : Improp
   datamask_read = X_MASK | F_MASK | ENERGY_MASK | VIRIAL_MASK;
   datamask_modify = F_MASK | ENERGY_MASK | VIRIAL_MASK;
 
-  k_warning_flag = DAT::tdual_int_scalar("Improper:warning_flag");
-  d_warning_flag = k_warning_flag.template view<DeviceType>();
-  h_warning_flag = k_warning_flag.view_host();
+  h_ev = decltype(h_ev)("improper:ev");
+
+  d_warning_flag = decltype(d_warning_flag)("Improper:warning_flag");
 
   centroidstressflag = CENTROID_NOTAVAIL;
 }
@@ -105,23 +106,15 @@ void ImproperHarmonicKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   nlocal = atom->nlocal;
   newton_bond = force->newton_bond;
 
-  h_warning_flag() = 0;
-  k_warning_flag.modify_host();
-  // sync on the default instance only (not a device-wide fence), so kernels
-  // running on other streams, e.g. an asynchronous pair style, keep running
-  k_warning_flag.template sync<DeviceType>(DeviceType());
-
   copymode = 1;
 
   // loop over neighbors of my atoms
 
-  EV_FLOAT ev;
-
   if (evflag) {
     if (newton_bond) {
-      Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagImproperHarmonicCompute<1,1> >(0,nimproperlist),*this,ev);
+      Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagImproperHarmonicCompute<1,1> >(0,nimproperlist),*this,h_ev);
     } else {
-      Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagImproperHarmonicCompute<0,1> >(0,nimproperlist),*this,ev);
+      Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagImproperHarmonicCompute<0,1> >(0,nimproperlist),*this,h_ev);
     }
   } else {
     if (newton_bond) {
@@ -131,22 +124,15 @@ void ImproperHarmonicKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
     }
   }
 
-  // error check
+  // add the global results now, or when verlet/kk collects them for all styles.
+  // a hybrid style needs those of its sub-styles right away
 
-  k_warning_flag.template modify<DeviceType>();
-  k_warning_flag.sync_host(DeviceType());
-  DeviceType().fence();
-  if (h_warning_flag())
-    error->warning(FLERR,"ImproperHarmonic problem");
-
-  if (eflag_global) energy += static_cast<double>(ev.evdwl);
-  if (vflag_global) {
-    virial[0] += static_cast<double>(ev.v[0]);
-    virial[1] += static_cast<double>(ev.v[1]);
-    virial[2] += static_cast<double>(ev.v[2]);
-    virial[3] += static_cast<double>(ev.v[3]);
-    virial[4] += static_cast<double>(ev.v[4]);
-    virial[5] += static_cast<double>(ev.v[5]);
+  if (lmp->kokkos->defer_results && (execution_space == Device) && (force->improper == this) &&
+      !eflag_atom && !vflag_atom) {
+    lmp->kokkos->deferred_results.emplace_back([this]() { add_results(); });
+  } else {
+    DeviceType().fence();
+    add_results();
   }
 
   if (eflag_atom) {
@@ -160,6 +146,34 @@ void ImproperHarmonicKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   }
 
   copymode = 0;
+}
+
+/* ----------------------------------------------------------------------
+   add global energy and virial of the last compute() to the tallies, check for problems
+   the kernel must have completed
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+void ImproperHarmonicKokkos<DeviceType>::add_results()
+{
+  if (d_warning_flag()) {
+    d_warning_flag() = 0;
+    error->warning(FLERR,"ImproperHarmonic problem");
+  }
+
+  if (!evflag) return;
+
+  const EV_FLOAT &ev = h_ev();
+
+  if (eflag_global) energy += static_cast<double>(ev.evdwl);
+  if (vflag_global) {
+    virial[0] += static_cast<double>(ev.v[0]);
+    virial[1] += static_cast<double>(ev.v[1]);
+    virial[2] += static_cast<double>(ev.v[2]);
+    virial[3] += static_cast<double>(ev.v[3]);
+    virial[4] += static_cast<double>(ev.v[4]);
+    virial[5] += static_cast<double>(ev.v[5]);
+  }
 }
 
 template<class DeviceType>

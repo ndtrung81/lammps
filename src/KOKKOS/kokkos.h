@@ -20,6 +20,7 @@
 #include "pair_kokkos.h"
 
 #include <functional>
+#include <vector>
 
 namespace LAMMPS_NS {
 
@@ -66,6 +67,18 @@ class KokkosLMP : protected Pointers {
   int pair_async;          // 1 = run it on a second device stream during verlet/kk runs
   int pair_async_allowed;  // set by VerletKokkos around the pair compute of a run step
   std::function<void()> pair_async_join;    // set by a pair style that left its kernel running
+
+  // global energies, virials, and error flags of styles that did not wait for
+  // their kernel.  During the force computation of a verlet/kk run step
+  // (defer_results = 1) a style may launch a kernel that writes them to host
+  // pinned memory, and append a function that adds them to its tallies.
+  // collect_results() waits once for all kernels and calls the functions.
+  // It also ends the deferral for this step, so whoever needs the tallies calls it.
+
+  int defer_results;
+  std::vector<std::function<void()>> deferred_results;
+  void collect_results();
+
   int newtonflag;
   int allow_overlap;
   double binsize;

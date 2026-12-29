@@ -22,6 +22,7 @@
 #include "atom_masks.h"
 #include "comm.h"
 #include "force.h"
+#include "kokkos.h"
 #include "math_const.h"
 #include "memory_kokkos.h"
 #include "neighbor_kokkos.h"
@@ -44,6 +45,8 @@ AngleCharmmKokkos<DeviceType>::AngleCharmmKokkos(LAMMPS *lmp) : AngleCharmm(lmp)
   execution_space = ExecutionSpaceFromDevice<DeviceType>::space;
   datamask_read = X_MASK | F_MASK | ENERGY_MASK | VIRIAL_MASK;
   datamask_modify = F_MASK | ENERGY_MASK | VIRIAL_MASK;
+
+  h_ev = decltype(h_ev)("angle:ev");
 
   centroidstressflag = CENTROID_NOTAVAIL;
 }
@@ -104,13 +107,11 @@ void AngleCharmmKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
 
   // loop over neighbors of my atoms
 
-  EV_FLOAT ev;
-
   if (evflag) {
     if (newton_bond) {
-      Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagAngleCharmmCompute<1,1> >(0,nanglelist),*this,ev);
+      Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagAngleCharmmCompute<1,1> >(0,nanglelist),*this,h_ev);
     } else {
-      Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagAngleCharmmCompute<0,1> >(0,nanglelist),*this,ev);
+      Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagAngleCharmmCompute<0,1> >(0,nanglelist),*this,h_ev);
     }
   } else {
     if (newton_bond) {
@@ -120,14 +121,15 @@ void AngleCharmmKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
     }
   }
 
-  if (eflag_global) energy += static_cast<double>(ev.evdwl);
-  if (vflag_global) {
-    virial[0] += static_cast<double>(ev.v[0]);
-    virial[1] += static_cast<double>(ev.v[1]);
-    virial[2] += static_cast<double>(ev.v[2]);
-    virial[3] += static_cast<double>(ev.v[3]);
-    virial[4] += static_cast<double>(ev.v[4]);
-    virial[5] += static_cast<double>(ev.v[5]);
+  // add the global results now, or when verlet/kk collects them for all styles.
+  // a hybrid style needs those of its sub-styles right away
+
+  if (evflag && lmp->kokkos->defer_results && (execution_space == Device) && (force->angle == this) &&
+      !eflag_atom && !vflag_atom) {
+    lmp->kokkos->deferred_results.emplace_back([this]() { add_results(); });
+  } else if (evflag) {
+    DeviceType().fence();
+    add_results();
   }
 
   if (eflag_atom) {
@@ -141,6 +143,29 @@ void AngleCharmmKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   }
 
   copymode = 0;
+}
+
+/* ----------------------------------------------------------------------
+   add global energy and virial of the last compute() to the tallies
+   the kernel must have completed
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+void AngleCharmmKokkos<DeviceType>::add_results()
+{
+  if (!evflag) return;
+
+  const EV_FLOAT &ev = h_ev();
+
+  if (eflag_global) energy += static_cast<double>(ev.evdwl);
+  if (vflag_global) {
+    virial[0] += static_cast<double>(ev.v[0]);
+    virial[1] += static_cast<double>(ev.v[1]);
+    virial[2] += static_cast<double>(ev.v[2]);
+    virial[3] += static_cast<double>(ev.v[3]);
+    virial[4] += static_cast<double>(ev.v[4]);
+    virial[5] += static_cast<double>(ev.v[5]);
+  }
 }
 
 template<class DeviceType>

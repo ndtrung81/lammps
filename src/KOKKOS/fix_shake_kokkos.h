@@ -229,6 +229,12 @@ class FixShakeKokkos : public FixShake, public KokkosBase {
   HAT::t_int_scalar h_error_flag;
   HAT::t_int_scalar h_nlist;
 
+  // global virial and error flag of post_force(), written by the kernel
+
+  Kokkos::View<EV_FLOAT,LMPPinnedHostType> h_ev;
+  Kokkos::View<int,LMPPinnedHostType> d_post_error_flag;
+  void add_results();
+
   template<int NEIGHFLAG>
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION

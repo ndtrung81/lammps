@@ -353,6 +353,7 @@ KokkosLMP::KokkosLMP(LAMMPS *lmp, int narg, char **arg) : Pointers(lmp)
   cluster_delta = 0.0;    // 0.0 = one third of the neighbor skin
   pair_async = 0;
   pair_async_allowed = 0;
+  defer_results = 0;
   if (ngpus > 0) {
     neighflag = FULL;
     neighflag_qeq = FULL;
@@ -878,6 +879,25 @@ void KokkosLMP::accelerator(int narg, char **arg)
   neighbor->binsize_user = binsize;
   if (binsize <= 0.0) neighbor->binsizeflag = 0;
   else neighbor->binsizeflag = 1;
+}
+
+/* ----------------------------------------------------------------------
+   wait for the kernels of styles that deferred their global results, and
+   add the results to the tallies of the styles
+------------------------------------------------------------------------- */
+
+void KokkosLMP::collect_results()
+{
+  defer_results = 0;
+  if (deferred_results.empty()) return;
+
+  LMPDeviceType().fence("KokkosLMP::collect_results");
+
+  // empty the list first: a function may stop with an error
+
+  auto results = std::move(deferred_results);
+  deferred_results.clear();
+  for (auto &add_results : results) add_results();
 }
 
 /* ---------------------------------------------------------------------- */

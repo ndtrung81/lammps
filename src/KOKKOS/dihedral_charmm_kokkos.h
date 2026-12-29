@@ -136,9 +136,10 @@ class DihedralCharmmKokkos : public DihedralCharmm {
   int eflag,vflag;
   KK_FLOAT qqrd2e;
 
-  DAT::tdual_int_scalar k_warning_flag;
-  typename AT::t_int_scalar d_warning_flag;
-  HAT::t_int_scalar h_warning_flag;
+  Kokkos::View<EVM_FLOAT,LMPPinnedHostType> h_evm;    // global energy and virial, written by the kernel
+  void add_results();
+
+  Kokkos::View<int,LMPPinnedHostType> d_warning_flag;    // set by the kernel, read on the host
 
   typename AT::t_kkfloat_2d d_lj14_1;
   typename AT::t_kkfloat_2d d_lj14_2;

@@ -277,7 +277,8 @@ void ModifyKokkos::pre_force(int vflag)
 
 void ModifyKokkos::pre_reverse(int eflag, int vflag)
 {
-  for_each_fix_kk(PRE_REVERSE, [=](Fix *ifix) {
+  for_each_fix_kk(PRE_REVERSE, [=, this](Fix *ifix) {
+    if (!ifix->defer_results_flag) lmp->kokkos->collect_results();
     ifix->pre_reverse(eflag, vflag);
   });
 }
@@ -290,11 +291,13 @@ void ModifyKokkos::pre_reverse(int eflag, int vflag)
 void ModifyKokkos::post_force(int vflag)
 {
   if (stagemask & POST_FORCE_GROUP)
-    for_each_fix_kk(POST_FORCE_GROUP, [vflag](Fix *ifix) {
+    for_each_fix_kk(POST_FORCE_GROUP, [vflag, this](Fix *ifix) {
+      if (!ifix->defer_results_flag) lmp->kokkos->collect_results();
       ifix->post_force(vflag);
     });
   if (stagemask & POST_FORCE)
-    for_each_fix_kk(POST_FORCE, [vflag](Fix *ifix) {
+    for_each_fix_kk(POST_FORCE, [vflag, this](Fix *ifix) {
+      if (!ifix->defer_results_flag) lmp->kokkos->collect_results();
       ifix->post_force(vflag);
     });
 }

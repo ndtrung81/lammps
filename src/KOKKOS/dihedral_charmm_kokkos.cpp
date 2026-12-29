@@ -47,9 +47,9 @@ DihedralCharmmKokkos<DeviceType>::DihedralCharmmKokkos(LAMMPS *lmp) : DihedralCh
   datamask_read = X_MASK | F_MASK | Q_MASK | ENERGY_MASK | VIRIAL_MASK | TYPE_MASK;
   datamask_modify = F_MASK | ENERGY_MASK | VIRIAL_MASK;
 
-  k_warning_flag = DAT::tdual_int_scalar("Dihedral:warning_flag");
-  d_warning_flag = k_warning_flag.template view<DeviceType>();
-  h_warning_flag = k_warning_flag.view_host();
+  h_evm = decltype(h_evm)("dihedral:evm");
+
+  d_warning_flag = decltype(d_warning_flag)("Dihedral:warning_flag");
 
   centroidstressflag = CENTROID_NOTAVAIL;
 }
@@ -121,23 +121,15 @@ void DihedralCharmmKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   newton_bond = force->newton_bond;
   qqrd2e = static_cast<KK_FLOAT>(force->qqrd2e);
 
-  h_warning_flag() = 0;
-  k_warning_flag.modify_host();
-  // sync on the default instance only (not a device-wide fence), so kernels
-  // running on other streams, e.g. an asynchronous pair style, keep running
-  k_warning_flag.template sync<DeviceType>(DeviceType());
-
   copymode = 1;
 
   // loop over neighbors of my atoms
 
-  EVM_FLOAT evm;
-
   if (evflag) {
     if (newton_bond) {
-      Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagDihedralCharmmCompute<1,1> >(0,ndihedrallist),*this,evm);
+      Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagDihedralCharmmCompute<1,1> >(0,ndihedrallist),*this,h_evm);
     } else {
-      Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagDihedralCharmmCompute<0,1> >(0,ndihedrallist),*this,evm);
+      Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagDihedralCharmmCompute<0,1> >(0,ndihedrallist),*this,h_evm);
     }
   } else {
     if (newton_bond) {
@@ -147,33 +139,15 @@ void DihedralCharmmKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
     }
   }
 
-  // error check
+  // add the global results now, or when verlet/kk collects them for all styles.
+  // a hybrid style needs those of its sub-styles right away
 
-  k_warning_flag.template modify<DeviceType>();
-  k_warning_flag.sync_host(DeviceType());
-  DeviceType().fence();
-  if (h_warning_flag())
-    error->warning(FLERR,"Dihedral problem");
-
-  if (eflag_global) {
-    energy += static_cast<double>(evm.emol);
-    force->pair->eng_vdwl += static_cast<double>(evm.evdwl);
-    force->pair->eng_coul += static_cast<double>(evm.ecoul);
-  }
-  if (vflag_global) {
-    virial[0] += static_cast<double>(evm.v[0]);
-    virial[1] += static_cast<double>(evm.v[1]);
-    virial[2] += static_cast<double>(evm.v[2]);
-    virial[3] += static_cast<double>(evm.v[3]);
-    virial[4] += static_cast<double>(evm.v[4]);
-    virial[5] += static_cast<double>(evm.v[5]);
-
-    force->pair->virial[0] += static_cast<double>(evm.vp[0]);
-    force->pair->virial[1] += static_cast<double>(evm.vp[1]);
-    force->pair->virial[2] += static_cast<double>(evm.vp[2]);
-    force->pair->virial[3] += static_cast<double>(evm.vp[3]);
-    force->pair->virial[4] += static_cast<double>(evm.vp[4]);
-    force->pair->virial[5] += static_cast<double>(evm.vp[5]);
+  if (lmp->kokkos->defer_results && (execution_space == Device) && (force->dihedral == this) &&
+      !eflag_atom && !vflag_atom) {
+    lmp->kokkos->deferred_results.emplace_back([this]() { add_results(); });
+  } else {
+    DeviceType().fence();
+    add_results();
   }
 
   // don't yet have dualviews for eatom and vatom in pair_kokkos,
@@ -209,6 +183,45 @@ void DihedralCharmmKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   }
 
   copymode = 0;
+}
+
+/* ----------------------------------------------------------------------
+   add global energy and virial of the last compute() to the tallies, check for problems
+   the kernel must have completed
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+void DihedralCharmmKokkos<DeviceType>::add_results()
+{
+  if (d_warning_flag()) {
+    d_warning_flag() = 0;
+    error->warning(FLERR,"Dihedral problem");
+  }
+
+  if (!evflag) return;
+
+  const EVM_FLOAT &evm = h_evm();
+
+  if (eflag_global) {
+    energy += static_cast<double>(evm.emol);
+    force->pair->eng_vdwl += static_cast<double>(evm.evdwl);
+    force->pair->eng_coul += static_cast<double>(evm.ecoul);
+  }
+  if (vflag_global) {
+    virial[0] += static_cast<double>(evm.v[0]);
+    virial[1] += static_cast<double>(evm.v[1]);
+    virial[2] += static_cast<double>(evm.v[2]);
+    virial[3] += static_cast<double>(evm.v[3]);
+    virial[4] += static_cast<double>(evm.v[4]);
+    virial[5] += static_cast<double>(evm.v[5]);
+
+    force->pair->virial[0] += static_cast<double>(evm.vp[0]);
+    force->pair->virial[1] += static_cast<double>(evm.vp[1]);
+    force->pair->virial[2] += static_cast<double>(evm.vp[2]);
+    force->pair->virial[3] += static_cast<double>(evm.vp[3]);
+    force->pair->virial[4] += static_cast<double>(evm.vp[4]);
+    force->pair->virial[5] += static_cast<double>(evm.vp[5]);
+  }
 }
 
 template<class DeviceType>

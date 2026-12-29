@@ -80,9 +80,10 @@ class ImproperHarmonicKokkos : public ImproperHarmonic {
   int nlocal,newton_bond;
   int eflag,vflag;
 
-  DAT::tdual_int_scalar k_warning_flag;
-  typename AT::t_int_scalar d_warning_flag;
-  HAT::t_int_scalar h_warning_flag;
+  Kokkos::View<EV_FLOAT,LMPPinnedHostType> h_ev;    // global energy and virial, written by the kernel
+  void add_results();
+
+  Kokkos::View<int,LMPPinnedHostType> d_warning_flag;    // set by the kernel, read on the host
 
   DAT::tdual_kkfloat_1d k_k;
   DAT::tdual_kkfloat_1d k_chi;

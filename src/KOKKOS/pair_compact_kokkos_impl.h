@@ -974,14 +974,21 @@ template <class DeviceType> void PairCompactKokkos<DeviceType>::join_cluster(LAM
       if (h_ev.extent(0) == 0)
         h_ev = Kokkos::View<double *, LMPPinnedHostType>("pair:cluster_ev_host", 8);
       Kokkos::deep_copy(space, h_ev, d_ev);
-      space.fence("PairCompactKokkos::join_cluster");
-      if (join_eflag) {
-        *join_eng_vdwl += h_ev(0);
-        *join_eng_coul += h_ev(1);
+      auto add_results = [this]() {
+        if (join_eflag) {
+          *join_eng_vdwl += h_ev(0);
+          *join_eng_coul += h_ev(1);
+        }
+        if (join_vflag)
+          for (int k = 0; k < 6; k++) join_virial[k] += h_ev(2 + k);
+        join_eflag = join_vflag = 0;
+      };
+      if (lmp->kokkos->defer_results)
+        lmp->kokkos->deferred_results.emplace_back(add_results);
+      else {
+        space.fence("PairCompactKokkos::join_cluster");
+        add_results();
       }
-      if (join_vflag)
-        for (int k = 0; k < 6; k++) join_virial[k] += h_ev(2 + k);
-      join_eflag = join_vflag = 0;
     }
   }
 #endif
