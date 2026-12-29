@@ -23,6 +23,7 @@
 #include "remap_kokkos.h"
 
 #include <cmath>
+#include <utility>
 
 using namespace LAMMPS_NS;
 
@@ -102,6 +103,51 @@ void FFT3dKokkos<DeviceType>::compute(typename FFT_AT::t_FFT_SCALAR_1d d_in, typ
   typename FFT_AT::t_FFT_DATA_1d d_out_data((FFT_KOKKOS_DATA_POINTER)d_out.data(),d_out.size()/2);
 
   fft_3d_kokkos(d_in_data,d_out_data,flag,plan);
+}
+
+/* ----------------------------------------------------------------------
+   nbatch in-place 3d FFTs of grids stored one after the other in d_data
+   cuFFT/hipFFT do them in one call if one proc holds the whole grid,
+   otherwise they are done one by one
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+void FFT3dKokkos<DeviceType>::compute_batch(typename FFT_AT::t_FFT_SCALAR_1d d_data, int nbatch, int flag)
+{
+#if defined(FFT_KOKKOS_CUFFT) || defined(FFT_KOKKOS_HIPFFT)
+  if (plan->use_3d && !plan->scaled) {
+    if (plan->nbatch != nbatch) {
+      int n[3] = {plan->nslow,plan->nmid,plan->nfast};
+#if defined(FFT_KOKKOS_CUFFT)
+      if (plan->use_batch) cufftDestroy(plan->plan_batch);
+      plan->use_batch = (cufftPlanMany(&(plan->plan_batch),3,n,nullptr,1,0,nullptr,1,0,
+                                       CUFFT_TYPE,nbatch) == CUFFT_SUCCESS);
+      if (plan->use_batch) cufftSetStream(plan->plan_batch,LMPDeviceType().cuda_stream());
+#else
+      if (plan->use_batch) hipfftDestroy(plan->plan_batch);
+      plan->use_batch = (hipfftPlanMany(&(plan->plan_batch),3,n,nullptr,1,0,nullptr,1,0,
+                                        HIPFFT_TYPE,nbatch) == HIPFFT_SUCCESS);
+      if (plan->use_batch) hipfftSetStream(plan->plan_batch,LMPDeviceType().hip_stream());
+#endif
+      plan->nbatch = nbatch;
+    }
+    if (plan->use_batch) {
+      auto ptr = (FFT_KOKKOS_DATA_POINTER) d_data.data();
+#if defined(FFT_KOKKOS_CUFFT)
+      cufftExec(plan->plan_batch,ptr,ptr,-flag);
+#else
+      hipfftExec(plan->plan_batch,ptr,ptr,-flag);
+#endif
+      return;
+    }
+  }
+#endif
+
+  const int n = d_data.extent(0)/nbatch;
+  for (int i = 0; i < nbatch; i++) {
+    typename FFT_AT::t_FFT_SCALAR_1d d_one = Kokkos::subview(d_data,std::make_pair(i*n,(i+1)*n));
+    compute(d_one,d_one,flag);
+  }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -847,6 +893,11 @@ struct fft_plan_3d_kokkos<DeviceType>* FFT3dKokkos<DeviceType>::fft_3d_create_pl
   // with a reordering of the data between them
 
   plan->use_3d = 0;
+  plan->nfast = nfast;
+  plan->nmid = nmid;
+  plan->nslow = nslow;
+  plan->nbatch = 0;
+  plan->use_batch = 0;
 #if defined(FFT_KOKKOS_CUFFT) || defined(FFT_KOKKOS_HIPFFT)
   if ((nprocs == 1) && (permute == 0) &&
       (in_ilo == 0) && (in_ihi == nfast-1) && (in_jlo == 0) && (in_jhi == nmid-1) &&
@@ -908,11 +959,13 @@ void FFT3dKokkos<DeviceType>::fft_3d_destroy_plan_kokkos(struct fft_plan_3d_kokk
   cufftDestroy(plan->plan_mid);
   cufftDestroy(plan->plan_slow);
   if (plan->use_3d) cufftDestroy(plan->plan_3d);
+  if (plan->use_batch) cufftDestroy(plan->plan_batch);
 #elif defined(FFT_KOKKOS_HIPFFT)
   hipfftDestroy(plan->plan_fast);
   hipfftDestroy(plan->plan_mid);
   hipfftDestroy(plan->plan_slow);
   if (plan->use_3d) hipfftDestroy(plan->plan_3d);
+  if (plan->use_batch) hipfftDestroy(plan->plan_batch);
 #elif defined (FFT_KOKKOS_KISS)
   delete kissfftKK;
 #endif

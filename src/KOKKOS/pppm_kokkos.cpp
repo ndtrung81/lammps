@@ -107,6 +107,7 @@ PPPMKokkos<DeviceType>::PPPMKokkos(LAMMPS *lmp) : PPPM(lmp)
   fft1 = nullptr;
   fft2 = nullptr;
   remap = nullptr;
+  wrap_flag = 0;
 
 #if defined (LMP_KOKKOS_GPU)
   #if defined(FFT_KOKKOS_KISS)
@@ -699,9 +700,11 @@ void PPPMKokkos<DeviceType>::compute(int eflag, int vflag)
   // all procs communicate density values from their ghost cells
   //   to fully sum contribution in their 3d bricks
   // remap from 3d decomposition to FFT decomposition
+  // with wrap_flag, brick2fft() also sums the ghost cells
 
-  gc->reverse_comm(Grid3d::KSPACE,this,REVERSE_RHO,1,sizeof(FFT_SCALAR),
-                   k_gc_buf1,k_gc_buf2,MPI_FFT_SCALAR);
+  if (!wrap_flag)
+    gc->reverse_comm(Grid3d::KSPACE,this,REVERSE_RHO,1,sizeof(FFT_SCALAR),
+                     k_gc_buf1,k_gc_buf2,MPI_FFT_SCALAR);
   brick2fft();
 
   // compute potential gradient on my FFT grid and
@@ -714,8 +717,11 @@ void PPPMKokkos<DeviceType>::compute(int eflag, int vflag)
   // all procs communicate E-field values
   // to fill ghost cells surrounding their 3d bricks
 
-  gc->forward_comm(Grid3d::KSPACE,this,FORWARD_IK,3,sizeof(FFT_SCALAR),
-                   k_gc_buf1,k_gc_buf2,MPI_FFT_SCALAR);
+  // with wrap_flag, poisson_ik() has filled them already
+
+  if (!wrap_flag)
+    gc->forward_comm(Grid3d::KSPACE,this,FORWARD_IK,3,sizeof(FFT_SCALAR),
+                     k_gc_buf1,k_gc_buf2,MPI_FFT_SCALAR);
 
   // extra per-atom energy/virial communication
 
@@ -903,6 +909,11 @@ void PPPMKokkos<DeviceType>::allocate()
   d_work2 = k_work2.view<DeviceType>();
   d_vg = typename AT::t_kkfloat_1d_6("pppm:vg",nfft_both);
 
+  wrap_flag = (nprocs == 1) && (triclinic == 0) &&
+    (nxlo_in == 0) && (nxhi_in == nx_pppm-1) && (nylo_in == 0) && (nyhi_in == ny_pppm-1) &&
+    (nzlo_in == 0) && (nzhi_in == nz_pppm-1);
+  if (wrap_flag) d_work3 = typename FFT_AT::t_FFT_SCALAR_1d("pppm:work3",6*nfft);
+
   if (triclinic == 0) {
     d_fkx = typename AT::t_kkfloat_1d("pppm:d_fkx",nxhi_fft-nxlo_fft+1);
     d_fky = typename AT::t_kkfloat_1d("pppm:d_fky",nyhi_fft-nylo_fft+1);
@@ -974,6 +985,7 @@ void PPPMKokkos<DeviceType>::deallocate()
   d_density_fft = typename FFT_AT::t_FFT_SCALAR_1d();
   d_work1 = typename FFT_AT::t_FFT_SCALAR_1d();
   d_work2 = typename FFT_AT::t_FFT_SCALAR_1d();
+  d_work3 = typename FFT_AT::t_FFT_SCALAR_1d();
 
   delete fft1;
   fft1 = nullptr;
@@ -1636,6 +1648,15 @@ void PPPMKokkos<DeviceType>::brick2fft()
   numx_inout = (nxhi_in-nxlo_out)-(nxlo_in-nxlo_out) + 1;
   const int inum_inout = numz_inout*numy_inout*numx_inout;
 
+  // whole grid on this proc: sum the ghost cells and copy to the FFT array at once
+
+  if (wrap_flag) {
+    copymode = 1;
+    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagPPPM_wrap_rho>(0,nfft),*this);
+    copymode = 0;
+    return;
+  }
+
   copymode = 1;
   Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagPPPM_brick2fft>(0,inum_inout),*this);
   copymode = 0;
@@ -1659,6 +1680,36 @@ void PPPMKokkos<DeviceType>::operator()(TagPPPM_brick2fft, const int &ii) const
 }
 
 /* ----------------------------------------------------------------------
+   density of an owned grid point = sum over all its periodic images in the
+   brick (itself and ghost cells), stored as complex input of the first FFT
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+// NOLINTNEXTLINE
+KOKKOS_INLINE_FUNCTION
+void PPPMKokkos<DeviceType>::operator()(TagPPPM_wrap_rho, const int &ii) const
+{
+  const int k = ii/(ny_pppm*nx_pppm);
+  const int j = (ii/nx_pppm) % ny_pppm;
+  const int i = ii % nx_pppm;
+
+  // image with the lowest index that is still inside the brick
+
+  const int klo = k - nz_pppm*((k-nzlo_out)/nz_pppm);
+  const int jlo = j - ny_pppm*((j-nylo_out)/ny_pppm);
+  const int ilo = i - nx_pppm*((i-nxlo_out)/nx_pppm);
+
+  FFT_SCALAR sum = 0;
+  for (int kk = klo; kk <= nzhi_out; kk += nz_pppm)
+    for (int jj = jlo; jj <= nyhi_out; jj += ny_pppm)
+      for (int im = ilo; im <= nxhi_out; im += nx_pppm)
+        sum += d_density_brick(kk-nzlo_out,jj-nylo_out,im-nxlo_out);
+
+  d_work1[2*ii] = sum;
+  d_work1[2*ii+1] = 0;
+}
+
+/* ----------------------------------------------------------------------
    FFT-based Poisson solver for ik
 ------------------------------------------------------------------------- */
 
@@ -1666,10 +1717,13 @@ template<class DeviceType>
 void PPPMKokkos<DeviceType>::poisson_ik()
 {
   // transform charge density (r -> k)
+  // with wrap_flag, brick2fft() has filled work1 already
 
-  copymode = 1;
-  Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagPPPM_poisson_ik1>(0,nfft),*this);
-  copymode = 0;
+  if (!wrap_flag) {
+    copymode = 1;
+    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagPPPM_poisson_ik1>(0,nfft),*this);
+    copymode = 0;
+  }
 
   fft1->compute(d_work1,d_work1,FFT3dKokkos<DeviceType>::FORWARD);
 
@@ -1712,6 +1766,25 @@ void PPPMKokkos<DeviceType>::poisson_ik()
 
   if (triclinic) {
     poisson_ik_triclinic();
+    return;
+  }
+
+  // whole grid on this proc: all 3 gradients in one batch of FFTs, then fill
+  // the owned and ghost cells of vdx,vdy,vdz
+
+  if (wrap_flag) {
+    copymode = 1;
+    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagPPPM_wrap_gradient>(0,nfft),*this);
+    copymode = 0;
+
+    fft2->compute_batch(d_work3,3,FFT3dKokkos<DeviceType>::BACKWARD);
+
+    numz_out = nzhi_out-nzlo_out + 1;
+    numy_out = nyhi_out-nylo_out + 1;
+    numx_out = nxhi_out-nxlo_out + 1;
+    copymode = 1;
+    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagPPPM_wrap_field>(0,numz_out*numy_out*numx_out),*this);
+    copymode = 0;
     return;
   }
 
@@ -1887,6 +1960,56 @@ void PPPMKokkos<DeviceType>::operator()(TagPPPM_poisson_ik10, const int &ii) con
   j += nylo_in-nylo_out;
   i += nxlo_in-nxlo_out;
   d_vdz_brick(k,j,i) = d_work2[n];
+}
+
+/* ----------------------------------------------------------------------
+   ik*V(k) for the x,y,z gradients, one after the other in work3
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+// NOLINTNEXTLINE
+KOKKOS_INLINE_FUNCTION
+void PPPMKokkos<DeviceType>::operator()(TagPPPM_wrap_gradient, const int &ii) const
+{
+  const int n = ii*2;
+  const FFT_SCALAR re = d_work1[n];
+  const FFT_SCALAR im = d_work1[n+1];
+  const FFT_SCALAR kx = static_cast<FFT_SCALAR>(d_fkx[ii % nx_pppm]);
+  const FFT_SCALAR ky = static_cast<FFT_SCALAR>(d_fky[(ii/nx_pppm) % ny_pppm]);
+  const FFT_SCALAR kz = static_cast<FFT_SCALAR>(d_fkz[ii/(ny_pppm*nx_pppm)]);
+  d_work3[n] = -kx*im;
+  d_work3[n+1] = kx*re;
+  d_work3[2*nfft+n] = -ky*im;
+  d_work3[2*nfft+n+1] = ky*re;
+  d_work3[4*nfft+n] = -kz*im;
+  d_work3[4*nfft+n+1] = kz*re;
+}
+
+/* ----------------------------------------------------------------------
+   copy the gradients to all cells of the brick, ghost cells take the values
+   of the owned cell they are a periodic image of
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+// NOLINTNEXTLINE
+KOKKOS_INLINE_FUNCTION
+void PPPMKokkos<DeviceType>::operator()(TagPPPM_wrap_field, const int &ii) const
+{
+  const int k = ii/(numy_out*numx_out);
+  const int j = (ii/numx_out) % numy_out;
+  const int i = ii % numx_out;
+
+  int kw = (k+nzlo_out) % nz_pppm;
+  int jw = (j+nylo_out) % ny_pppm;
+  int iw = (i+nxlo_out) % nx_pppm;
+  if (kw < 0) kw += nz_pppm;
+  if (jw < 0) jw += ny_pppm;
+  if (iw < 0) iw += nx_pppm;
+
+  const int n = 2*((kw*ny_pppm + jw)*nx_pppm + iw);
+  d_vdx_brick(k,j,i) = d_work3[n];
+  d_vdy_brick(k,j,i) = d_work3[2*nfft+n];
+  d_vdz_brick(k,j,i) = d_work3[4*nfft+n];
 }
 
 /* ----------------------------------------------------------------------

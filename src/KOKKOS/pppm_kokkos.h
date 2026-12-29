@@ -64,6 +64,9 @@ struct TagPPPM_poisson_ik7{};
 struct TagPPPM_poisson_ik8{};
 struct TagPPPM_poisson_ik9{};
 struct TagPPPM_poisson_ik10{};
+struct TagPPPM_wrap_rho{};
+struct TagPPPM_wrap_gradient{};
+struct TagPPPM_wrap_field{};
 struct TagPPPM_poisson_ik_triclinic1{};
 struct TagPPPM_poisson_ik_triclinic2{};
 struct TagPPPM_poisson_ik_triclinic3{};
@@ -227,6 +230,18 @@ class PPPMKokkos : public PPPM, public KokkosBaseFFT {
   KOKKOS_INLINE_FUNCTION
   void operator()(TagPPPM_poisson_ik10, const int&) const;
 
+  // NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  void operator()(TagPPPM_wrap_rho, const int&) const;
+
+  // NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  void operator()(TagPPPM_wrap_gradient, const int&) const;
+
+  // NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  void operator()(TagPPPM_wrap_field, const int&) const;
+
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   void operator()(TagPPPM_poisson_ik_triclinic1, const int&) const;
@@ -384,6 +399,11 @@ class PPPMKokkos : public PPPM, public KokkosBaseFFT {
   int numx_fft,numy_fft,numz_fft;
   int numx_inout,numy_inout,numz_inout;
   int numx_out,numy_out,numz_out;
+
+  // 1 if this proc owns the whole grid (orthogonal box): ghost grid points are
+  // periodic images of owned ones, no grid communication and no remaps
+  int wrap_flag;
+  typename FFT_AT::t_FFT_SCALAR_1d d_work3;    // x,y,z gradients for one batched FFT
   int ix,iy,nlocal;
 
   // Local copies of the domain box tilt etc.

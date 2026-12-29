@@ -57,6 +57,9 @@ struct fft_plan_3d_kokkos {
   int normnum;                      // # of values to rescale
   double norm;                      // normalization factor for rescaling
   int use_3d;                       // 1 = one 3d FFT library call, no remaps
+  int nfast,nmid,nslow;             // size of the global grid
+  int nbatch;                       // # of 3d FFTs in plan_batch, 0 = no plan yet
+  int use_batch;                    // 1 = plan_batch exists
 
                                     // system specific 1d FFT info
 #if defined(FFT_KOKKOS_MKL_GPU)
@@ -79,11 +82,13 @@ struct fft_plan_3d_kokkos {
   cufftHandle plan_mid;
   cufftHandle plan_slow;
   cufftHandle plan_3d;
+  cufftHandle plan_batch;
 #elif defined(FFT_KOKKOS_HIPFFT)
   hipfftHandle plan_fast;
   hipfftHandle plan_mid;
   hipfftHandle plan_slow;
   hipfftHandle plan_3d;
+  hipfftHandle plan_batch;
 #else
   kiss_fft_state_kokkos<DeviceType> cfg_fast_forward;
   kiss_fft_state_kokkos<DeviceType> cfg_fast_backward;
@@ -107,6 +112,7 @@ class FFT3dKokkos : protected Pointers {
         int,int,int *,int,int,int);
   ~FFT3dKokkos() override;
   void compute(typename FFT_AT::t_FFT_SCALAR_1d, typename FFT_AT::t_FFT_SCALAR_1d, int);
+  void compute_batch(typename FFT_AT::t_FFT_SCALAR_1d, int, int);
   void timing1d(typename FFT_AT::t_FFT_SCALAR_1d, int, int);
 
  private:
